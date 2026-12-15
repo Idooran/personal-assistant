@@ -1014,7 +1014,7 @@ def _build_prompt(
             f"Scheduling: use `schedule_task` with whatsapp_group={group_jid!r}"
             " (or another named group); use `snooze_task`/`unsnooze_task` for task snoozes.",
             "On-demand skills (read `.cursor/skills/<name>/SKILL.md` ONLY if needed):"
-            " aliexpress-cart, grocery-basket (Wolt/Shufersal), text-to-speech"
+            " aliexpress-cart, eran-organic, grocery-basket (Wolt/Shufersal), text-to-speech"
             " (keep default `--backend auto`), transcribe-audio, calendar-triage,"
             " expense-tracking, iherb, travel-planning.",
         ]

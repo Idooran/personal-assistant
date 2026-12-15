@@ -40,6 +40,12 @@ If the user hasn't picked their features yet, start by following [`prompts/01-in
 5. **Configure secrets (never commit!)**: Copy `bot/.env.example` to `/etc/assistant.env` (`chmod 600`), fill in the user's chosen LLM key (`ANTHROPIC_API_KEY` or `GEMINI_API_KEY` or `CURSOR_API_KEY`), `WHATSAPP_GROUPS`, `WHATSAPP_TRIGGER`, and any chosen optional integrations.
 6. **Start service**: Install `systemd/assistant.service` (includes `KillMode=mixed` and `TimeoutStopSec=35`), run `systemctl enable --now assistant`, and verify with a test message in WhatsApp.
 
+## Eran Organic
+
+`bot/eran_organic/` is an optional HTTP client for eranorgani.co.il (search, cart, delivery days, checkout review, place order). `bot/mcp_setup.py` registers the `eran-organic` server only when both `ERAN_ORGANIC_EMAIL` and `ERAN_ORGANIC_PASSWORD` are set, and only outside work-only mode. It is not on the tasks-only allow-list. The child process receives those env names through the mode-600 catalog; cookies go to `ERAN_ORGANIC_COOKIE_FILE` (default `/srv/secure/bot/eran-organic/cookies.json`, mode 600).
+
+`eran_place_order` pays with the card already saved on the account. It raises unless `confirm` is true and `confirm_total_ils` equals the live checkout total. It does not take a card number. Weighed lines are flagged `estimate` on `eran_checkout_review`. The shop HTTP calls are not a separate token charge; the WhatsApp turn is still priced by `bot/cost_tracker.py`. Instructions: `skills/eran-organic/SKILL.md`. Setup: `guide/eran-organic.md`.
+
 ## Hard rules
 - Never commit `.env`, `bot/data/`, credentials, JIDs, phone numbers, or personal PII.
 - Always confirm with the user before placing paid orders, sending emails/messages to other people, or deleting Notion pages.

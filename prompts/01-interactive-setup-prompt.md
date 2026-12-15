@@ -28,6 +28,7 @@ Greet me briefly and ask me these 3 things (keep it super easy to answer):
    7. **AliExpress & iHerb (built-in)** — Search shipped-to-Israel in ILS and add to cart.
    8. **Kindergarten Photo Detector (built-in)** — Watches a kindergarten WhatsApp group, uses 2-stage Vision AI to find my child by face + outfit (confirming with parents first and auto-learning lookalike classmates when we say "no"), and forwards only my child's photos to a family album group.
    9. **Israeli Credit Cards / Investments / Pension (optional, read-only)** — Max / Amex / Isracard (`finance/`), Meitav (`urh/ordernet-mcp`), Misalka (`urh/swiftness-mcp`).
+   10. **Eran Organic (built-in)** — Search ערן אורגני, build a cart, and pay with the card already saved on that account. Checkout is refused unless you just approved the exact total.
 
 2. **Where should it run?**
    - **Option A — Kamatera Linux VM in Israel (Recommended, ~$10–$15/mo or less):** Always-on 24/7, Israeli IP so Israeli sites (Shufersal, Maccabi, Max/Amex) don't block logins. I'll walk you through creating it click-by-click.
@@ -96,6 +97,7 @@ For each feature I picked in Phase 1, clone/configure it into the bot's lazy-loa
 - **Ontopo:** `git clone https://github.com/erezd/ontopo-mcp /opt/mcps/ontopo-mcp && npm install`
 - **Notion / Gmail / Google Calendar:** Configure the standard `npx -y` MCP servers and guide me through OAuth/token setup one by one (using SSH port-forwarding `-L 3000:localhost:3000` / `-L 3500:localhost:3500` when needed).
 - **AliExpress / iHerb:** Already inside `bot/` — just set `ALIEXPRESS_EMAIL` if wanted.
+- **Eran Organic:** Already inside `bot/eran_organic/`. Set `ERAN_ORGANIC_EMAIL` and `ERAN_ORGANIC_PASSWORD` in `/etc/assistant.env` (`chmod 600`). Leave both empty to keep it unloaded. Never ask for a card number. See `guide/eran-organic.md`.
 - **Kindergarten Photo Detector:** Ask me for the 3 group names (kindergarten source, private parents confirm group, family album), resolve their JIDs into `GAN_SOURCE_JID` / `GAN_ASK_JID` / `GAN_ALBUM_JID`, and ask me to drop 2–3 clear photos of my child into `bot/data/gan_photos/references/`.
 - **Optional Israeli Finance / Pension:** Wire `finance/` (`finance/setup.sh`), `https://github.com/urh/ordernet-mcp`, and/or `https://github.com/urh/swiftness-mcp`.
 

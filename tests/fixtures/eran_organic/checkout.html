@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="he">
+<body class="cart_page">
+<form class="fajax" method="post" action="/Cart/complete">
+  <ul class="cart-list">
+    <li attr-id="326">
+      <span class="name">שעועית ירוקה אורגנית</span>
+      <span class="product_total_price">18.50</span>
+      <p>0.3 ק"ג יחידה</p>
+    </li>
+    <li attr-id="2354">
+      <span class="name">עגבניה לב השור</span>
+      <span class="product_total_price">23.50</span>
+      <p>מחיר יעודכן ביחס למשקל ~ק"ג</p>
+    </li>
+  </ul>
+  <p>מינימום הזמנה 30 ₪</p>
+  <input class="calc_checkout_price_shipping" type="radio" name="shipping_id" value="zone" attr-price="29.5" checked>
+  <div id="choose_day">
+    <label><input type="radio" name="delivery_day" value="thu" checked> חמישי 15:00-22:30</label>
+  </div>
+  <div id="checkout_total"><span attr-total="42.00">42.00</span></div>
+  <label><input type="radio" name="payment_method" value="saved" checked> כרטיס אשראי שמור</label>
+  <button type="submit" name="send" value="1">אישור הזמנה</button>
+</form>
+</body>
+</html>
