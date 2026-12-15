@@ -273,6 +273,27 @@ async def _run_scheduled(
         except Exception as e:
             agent_failed = True
             reply = f":warning: task reminder error: `{e}`"
+    elif "task_due_whatsapp.py" in prompt:
+        import subprocess
+        log.info("scheduled task %d: running due reminders directly (bypass agent)", task_id)
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                ["/opt/assistant/.venv/bin/python",
+                 "/opt/assistant/scripts/task_due_whatsapp.py"],
+                cwd="/opt/assistant", capture_output=True, text=True, timeout=180,
+            )
+            if proc.returncode != 0:
+                agent_failed = True
+                reply = (
+                    f":warning: due reminders exited {proc.returncode}: "
+                    f"`{((proc.stderr or '') + (proc.stdout or ''))[-300:]}`"
+                )
+            else:
+                reply = ""
+        except Exception as e:
+            agent_failed = True
+            reply = f":warning: due reminders error: `{e}`"
     elif "weekly_savings_whatsapp.py" in prompt:
         import subprocess
         log.info("scheduled task %d: running weekly savings note directly (bypass agent)", task_id)

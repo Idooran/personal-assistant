@@ -980,6 +980,7 @@ def _build_prompt(
     group_name: str = "עוזר אישי",
     group_jid: str = "",
     rules_block: str = "",
+    tasks_only: bool = False,
 ) -> str:
     """Wrap the user message with WhatsApp-flavored agent instructions.
 
@@ -1014,7 +1015,7 @@ def _build_prompt(
             f"Scheduling: use `schedule_task` with whatsapp_group={group_jid!r}"
             " (or another named group); use `snooze_task`/`unsnooze_task` for task snoozes.",
             "On-demand skills (read `.cursor/skills/<name>/SKILL.md` ONLY if needed):"
-            " aliexpress-cart, grocery-basket (Wolt/Shufersal), text-to-speech"
+            " shared-tasks, aliexpress-cart, grocery-basket (Wolt/Shufersal), text-to-speech"
             " (keep default `--backend auto`), transcribe-audio, calendar-triage,"
             " expense-tracking, iherb, travel-planning.",
         ]
@@ -1076,6 +1077,13 @@ def _build_prompt(
                 "This is the start of a fresh session — assume no prior context"
                 " unless the user supplies it."
             )
+    if tasks_only:
+        preamble_parts.append(
+            "This chat is tasks-only. Use add_task, list_tasks, complete_task, "
+            "snooze_task, unsnooze_task, and list_task_snoozes. Other tools are "
+            "refused by the runtime, including schedule_task, Gmail, calendar, "
+            "and shopping. Read `.cursor/skills/shared-tasks/SKILL.md`."
+        )
     preamble = " ".join(preamble_parts)
 
     if source == "media":
@@ -2269,7 +2277,12 @@ class WhatsAppListener:
                 await self._send_safe(chat_jid, status_reply)
                 return
 
-            if _is_funds_check(
+            from .tool_policy import tool_policy_for_chat
+
+            tasks_policy = tool_policy_for_chat(
+                chat_jid, self.cfg.whatsapp_tasks_only_groups
+            )
+            if tasks_policy is None and _is_funds_check(
                 chat_jid, self._groups.get(chat_jid) or "", user_text
             ):
                 progress.set_step("מושך מיטב ומסלקה...")
@@ -2294,6 +2307,7 @@ class WhatsAppListener:
                 ),
                 group_jid=chat_jid,
                 rules_block=self._rules_block(chat_jid),
+                tasks_only=tasks_policy is not None,
             )
 
             # Pick fast vs deep tier per request. The router strips the
@@ -2329,6 +2343,7 @@ class WhatsAppListener:
                         workspace=self.cfg.workspace,
                         timeout=AGENT_TIMEOUT_SEC,
                         on_event=progress.handle_event,
+                        tool_policy=tasks_policy,
                     )
                 except AgentRunError as resume_err:
                     err_low = str(resume_err).lower()
@@ -2367,6 +2382,7 @@ class WhatsAppListener:
                             ),
                             group_jid=chat_jid,
                             rules_block=self._rules_block(chat_jid),
+                            tasks_only=tasks_policy is not None,
                         )
                         result = await run_agent(
                             fresh_prompt,
@@ -2375,6 +2391,7 @@ class WhatsAppListener:
                             workspace=self.cfg.workspace,
                             timeout=AGENT_TIMEOUT_SEC,
                             on_event=progress.handle_event,
+                            tool_policy=tasks_policy,
                         )
                     else:
                         raise
@@ -2492,7 +2509,11 @@ class WhatsAppListener:
             # agent didn't. Off unless WHATSAPP_MEMORY_REFLECTION=1. Runs after
             # the reply is sent (user already got their answer) and never breaks
             # the turn.
-            if self.cfg.whatsapp_memory_reflection and source != "media":
+            if (
+                self.cfg.whatsapp_memory_reflection
+                and source != "media"
+                and tasks_policy is None
+            ):
                 try:
                     await self._run_memory_reflection(chat_jid, user_text, reply)
                 except Exception:  # noqa: BLE001

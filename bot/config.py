@@ -139,6 +139,10 @@ class Config:
     transcribe_script: Path = Path("/opt/assistant/scripts/transcribe_audio.py")
     tts_python: Path = Path("/opt/assistant/.venv-tts/bin/python")
     tts_script: Path = Path("/opt/assistant/scripts/text_to_speech.py")
+    # WhatsApp group JIDs where the model may use only the shared Tasks tools.
+    # Matched by JID, same as WHATSAPP_OWNER_EXCEPT_GROUPS. The owner's private
+    # group is not listed here and keeps the full tool set.
+    whatsapp_tasks_only_groups: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def db_path(self) -> Path:
@@ -385,6 +389,13 @@ def load_config() -> Config:
         transcribe_script=transcribe_script,
         tts_python=tts_python,
         tts_script=tts_script,
+        whatsapp_tasks_only_groups=frozenset(
+            j.strip()
+            for j in os.environ.get("WHATSAPP_TASKS_ONLY_GROUPS", "").replace(
+                "\n", ","
+            ).split(",")
+            if j.strip()
+        ),
         whatsapp_trigger=os.environ.get("WHATSAPP_TRIGGER", "עוזרי"),
         whatsapp_poll_interval_sec=float(
             os.environ.get("WHATSAPP_POLL_INTERVAL_SEC", "30")

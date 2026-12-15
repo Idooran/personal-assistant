@@ -21,7 +21,9 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from .db import DB
+from .notion_tasks import add_task, complete_task, list_tasks_text, load_tasks_config
 from .task_reminder import list_snoozes, snooze_task, unsnooze_task
+from .tool_policy import SELF_TASK_TOOLS, tasks_only_enabled
 
 log = logging.getLogger(__name__)
 
@@ -85,9 +87,74 @@ def _resolve_group(spec: str) -> str | None:
     return None
 
 
+def _option_line(label: str, values: tuple[str, ...]) -> str:
+    if not values:
+        return ""
+    return f" {label}: {', '.join(values)}."
+
+
+def _crud_tools() -> list[Tool]:
+    cfg = load_tasks_config()
+    owners = _option_line("Owners", cfg.owners)
+    categories = _option_line("Categories", cfg.categories)
+    return [
+        Tool(
+            name="add_task",
+            description=(
+                "Add one row to the shared Notion Tasks database "
+                "(NOTION_TASKS_DATABASE_ID only). "
+                f"title is the Task name.{owners}{categories} "
+                "due is YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS (Asia/Jerusalem). "
+                "Date-only rows remind at TASKS_DUE_DEFAULT_TIME. "
+                "Do not use this for any other Notion database."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "category": {"type": "string"},
+                    "due": {"type": "string", "description": "YYYY-MM-DD or ISO datetime"},
+                    "status": {"type": "string"},
+                },
+                "required": ["title"],
+            },
+        ),
+        Tool(
+            name="list_tasks",
+            description=(
+                "List open tasks from the shared Notion Tasks database, "
+                "grouped by category, with owner and due. Optional filters: "
+                f"category, owner.{categories}{owners} "
+                "Snoozed tasks are hidden. include_done lists completed rows too."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "include_done": {"type": "boolean", "default": False},
+                },
+            },
+        ),
+        Tool(
+            name="complete_task",
+            description=(
+                "Mark one open Tasks-database row done. key is the number from "
+                "the latest list_tasks or Saturday digest, the title, or the page id."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
+            },
+        ),
+    ]
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
-    return [
+    tools = [
         Tool(
             name="schedule_task",
             description=(
@@ -207,6 +274,7 @@ async def list_tools() -> list[Tool]:
             description="List snoozed personal Notion tasks, including ones whose date has passed.",
             inputSchema={"type": "object", "properties": {}},
         ),
+        *_crud_tools(),
         Tool(
             name="request_bot_restart",
             description=(
@@ -230,10 +298,37 @@ async def list_tools() -> list[Tool]:
             inputSchema={"type": "object", "properties": {}},
         ),
     ]
+    if tasks_only_enabled():
+        tools = [tool for tool in tools if tool.name in SELF_TASK_TOOLS]
+    return tools
 
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    if tasks_only_enabled() and name not in SELF_TASK_TOOLS:
+        return [TextContent(
+            type="text",
+            text="ERROR: this chat can only use task tools",
+        )]
+    if name == "add_task":
+        return [TextContent(type="text", text=add_task(
+            title=str(arguments.get("title") or ""),
+            owner=str(arguments.get("owner") or ""),
+            category=str(arguments.get("category") or ""),
+            due=str(arguments.get("due") or ""),
+            status=str(arguments.get("status") or ""),
+        ))]
+    if name == "list_tasks":
+        return [TextContent(type="text", text=list_tasks_text(
+            category=str(arguments.get("category") or ""),
+            owner=str(arguments.get("owner") or ""),
+            include_done=bool(arguments.get("include_done", False)),
+        ))]
+    if name == "complete_task":
+        return [TextContent(
+            type="text",
+            text=complete_task(str(arguments.get("key") or "")),
+        )]
     if name == "request_bot_restart":
         return await _request_bot_restart()
 
