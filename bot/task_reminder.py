@@ -55,6 +55,12 @@ class Task:
     due: str | None = None
     edited: str = ""
     url: str = ""
+    owner: str = ""
+    category: str = ""
+    status: str = ""
+    # Notion `start` exactly as stored, including a clock time when there is one.
+    # Reminder identity uses this so a re-dated task pings again.
+    due_raw: str = ""
 
 
 def memory_path() -> Path:
@@ -109,12 +115,43 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip()).casefold()
 
 
+def _list_blocks(data: dict) -> list[dict]:
+    blocks = []
+    for key in ("last_list", "last_digest"):
+        block = data.get(key) or {}
+        if isinstance(block, dict) and block.get("items"):
+            blocks.append(block)
+    return blocks
+
+
+def _newest_items(data: dict) -> list:
+    """Numbers refer to the most recent list the chat saw (a list_tasks
+    reply, or the Saturday digest if that was later)."""
+    blocks = _list_blocks(data)
+    if not blocks:
+        return []
+
+    def stamp(block: dict) -> str:
+        return str(block.get("at") or block.get("date") or "")
+
+    blocks.sort(key=stamp)
+    return list(blocks[-1].get("items") or [])
+
+
+def _all_listed_items(data: dict) -> list:
+    items: list = []
+    for block in _list_blocks(data):
+        items.extend(block.get("items") or [])
+    return items
+
+
 def resolve_task_key(key: str, data: dict) -> str | None:
-    """Map a number, title, or page id from the last digest to a page id."""
+    """Map a number, title, or page id from the latest list to a page id."""
     raw = (key or "").strip()
     if not raw:
         return None
-    items = (data.get("last_digest") or {}).get("items") or []
+    items = _newest_items(data)
+    titled = _all_listed_items(data)
     snoozes = data.get("snoozes") or {}
     if raw in snoozes:
         return raw
@@ -125,11 +162,11 @@ def resolve_task_key(key: str, data: dict) -> str | None:
                 return str(item["page_id"])
         return None
     folded = _norm(raw)
-    for item in items:
+    for item in titled:
         if str(item.get("page_id") or "") == raw:
             return raw
     hits = []
-    for item in items:
+    for item in titled:
         title = _norm(str(item.get("title") or ""))
         if title and (folded == title or folded in title or title in folded):
             hits.append(str(item.get("page_id") or ""))
@@ -149,7 +186,7 @@ def snooze_task(key: str, until: str, note: str = "", path: Path | None = None) 
         return f"לא מצאתי משימה בשם {key!r}. תנו מספר מהרשימה האחרונה, או את הכותרת."
     day = _parse_until(until)
     title = ""
-    for item in (data.get("last_digest") or {}).get("items") or []:
+    for item in _all_listed_items(data):
         if str(item.get("page_id")) == page_id:
             title = str(item.get("title") or "")
             break
@@ -300,36 +337,130 @@ def propose(title: str) -> str:
     return ""
 
 
+def format_due(raw: str | None) -> str:
+    """`2026-12-20` → `20/12`. A clock time is kept: `20/12 14:30`."""
+    text = (raw or "").strip()
+    if len(text) < 10:
+        return ""
+    try:
+        year_s, month_s, day_s = text[:10].split("-")
+        day, month = int(day_s), int(month_s)
+        int(year_s)
+    except ValueError:
+        return text
+    clock = ""
+    if "T" in text[10:]:
+        hhmm = text.split("T", 1)[1][:5]
+        if re.fullmatch(r"\d{2}:\d{2}", hhmm):
+            clock = f" {hhmm}"
+    return f"{day}/{month}{clock}"
+
+
+def _category_order() -> list[str]:
+    raw = os.environ.get("TASKS_CATEGORIES", "קניות,תינוק,אישי,בית")
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def group_tasks(tasks: list[Task]) -> list[tuple[str, list[Task]]]:
+    """Known categories first (env order), then any other names, then uncategorized."""
+    order = _category_order()
+    buckets: dict[str, list[Task]] = {}
+    for task in tasks:
+        buckets.setdefault(task.category or "", []).append(task)
+    for items in buckets.values():
+        items.sort(key=lambda t: ((t.due_raw or t.due or "9999-99-99"), t.title))
+
+    def rank(name: str) -> tuple:
+        if not name:
+            return (2, "")
+        try:
+            return (0, order.index(name))
+        except ValueError:
+            return (1, name.casefold())
+
+    labels = sorted(buckets, key=rank)
+    return [(name or "בלי קטגוריה", buckets[name]) for name in labels]
+
+
+def _task_line(n: int, task: Task) -> str:
+    bits = [f"{n}. {task.title}"]
+    if task.owner:
+        bits.append(task.owner)
+    due = format_due(task.due_raw or task.due or "")
+    if due:
+        bits.append(due)
+    return " — ".join(bits)
+
+
 def render_message(tasks: list[Task], snoozed: int, today: date | None = None) -> str:
     today = today or _today()
     lines = [f"משימות פתוחות ({today.day}/{today.month})"]
     if not tasks:
         lines.append("אין משימות פתוחות.")
-    for i, task in enumerate(tasks, 1):
-        due = f" ({task.due})" if task.due else ""
-        lines.append(f"{i}. {task.title}{due}")
-    offers = [(i, propose(task.title)) for i, task in enumerate(tasks, 1)]
-    offers = [(i, line) for i, line in offers if line]
-    if offers:
-        lines.append("")
-        lines.append("איפה אני יכול לעזור")
-        for i, line in offers:
-            lines.append(f"{i}. {line}")
+    else:
+        n = 0
+        for label, items in group_tasks(tasks):
+            lines.append("")
+            lines.append(f"*{label}*")
+            for task in items:
+                n += 1
+                lines.append(_task_line(n, task))
     if snoozed:
         lines.append(f"בדחייה: {snoozed}")
     lines.append("לדחות: עוזרי תדחה את 1 עד YYYY-MM-DD")
     return "\n".join(lines)
 
 
-def remember_digest(tasks: list[Task], today: date | None = None, path: Path | None = None) -> None:
-    path = path or memory_path()
-    data = load_memory(path)
-    today = today or _today()
-    data["last_digest"] = {
+def render_reminders(tasks: list[Task]) -> str:
+    lines = ["תזכורת"]
+    for task in tasks:
+        bits = [task.title]
+        if task.owner:
+            bits.append(task.owner)
+        if task.category:
+            bits.append(task.category)
+        due = format_due(task.due_raw or task.due or "")
+        if due:
+            bits.append(due)
+        lines.append(" — ".join(bits))
+    return "\n".join(lines)
+
+
+def _stamp_items(tasks: list[Task], today: date) -> dict:
+    return {
+        "at": datetime.now(IL).isoformat(timespec="seconds"),
         "date": today.isoformat(),
         "items": [
             {"n": i, "page_id": task.page_id, "title": task.title}
             for i, task in enumerate(tasks, 1)
         ],
     }
+
+
+def remember_digest(tasks: list[Task], today: date | None = None, path: Path | None = None) -> None:
+    path = path or memory_path()
+    data = load_memory(path)
+    today = today or _today()
+    data["last_digest"] = _stamp_items(tasks, today)
+    save_memory(data, path)
+
+
+def remember_list(tasks: list[Task], today: date | None = None, path: Path | None = None) -> None:
+    path = path or memory_path()
+    data = load_memory(path)
+    today = today or _today()
+    data["last_list"] = _stamp_items(tasks, today)
+    save_memory(data, path)
+
+
+def remember_reminders(tasks: list[Task], now: datetime | None = None, path: Path | None = None) -> None:
+    path = path or memory_path()
+    data = load_memory(path)
+    now = now or datetime.now(IL)
+    data.setdefault("reminders", {})
+    for task in tasks:
+        data["reminders"][task.page_id] = {
+            "due": task.due_raw or task.due or "",
+            "sent": now.isoformat(timespec="seconds"),
+        }
     save_memory(data, path)

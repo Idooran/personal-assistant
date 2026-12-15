@@ -405,6 +405,33 @@ async def list_tools() -> list[Tool]:
     ]
 
 
+def _policy_database_id() -> str:
+    return os.environ.get("NOTION_TASKS_DATABASE_ID", "").strip()
+
+
+def _refuse_tasks_only(server_name: str, tool: str, arguments: dict | None):
+    """Return an error string when this turn's chat may not make the call."""
+    from .tool_policy import TASKS_ONLY, assess_gateway_request, tasks_only_enabled
+
+    if not tasks_only_enabled():
+        return None
+    gate = assess_gateway_request(
+        server_name,
+        tool,
+        arguments or {},
+        policy=TASKS_ONLY,
+        database_id=_policy_database_id(),
+    )
+    if not gate.allowed:
+        return gate.reason or "refused"
+    if gate.check_page_id:
+        from .notion_tasks import page_in_tasks_database
+
+        if not page_in_tasks_database(gate.check_page_id, _policy_database_id()):
+            return "that page is not in the Tasks database"
+    return None
+
+
 def _arguments(raw) -> dict:
     if raw is None:
         return {}
@@ -424,13 +451,24 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         if not server_name:
             return _text("ERROR: server is required")
         if name == "mcp_load":
+            refused = _refuse_tasks_only(server_name, "", None)
+            if refused:
+                return _text("ERROR: " + refused)
             tools = await pool.load(server_name)
+            from .tool_policy import filter_notion_tools, tasks_only_enabled
+
+            if tasks_only_enabled():
+                tools = filter_notion_tools(tools, database_id=_policy_database_id())
             return _text(json.dumps({"server": server_name, "tools": tools}, ensure_ascii=False))
         if name == "mcp_call":
             tool = str(arguments.get("tool") or "").strip()
             if not tool:
                 return _text("ERROR: tool is required")
-            body = await pool.call(server_name, tool, _arguments(arguments.get("arguments")))
+            call_args = _arguments(arguments.get("arguments"))
+            refused = _refuse_tasks_only(server_name, tool, call_args)
+            if refused:
+                return _text("ERROR: " + refused)
+            body = await pool.call(server_name, tool, call_args)
             return _text(body)
         return _text(f"ERROR: unknown tool {name}")
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):

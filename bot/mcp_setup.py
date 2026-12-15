@@ -147,12 +147,40 @@ def _resolve_github_mcp_command() -> str:
     return "github-mcp-server"
 
 
+def sync_cursor_skills(workspace: Path) -> list[str]:
+    """Copy ``skills/<name>/SKILL.md`` into ``.cursor/skills/``, where Antigravity
+    and the WhatsApp prompt load on-demand skills. Returns the skill names
+    copied. Existing identical files are left untouched. Nothing under
+    ``bot/data`` or any env file is copied."""
+    src_root = workspace / "skills"
+    dst_root = workspace / ".cursor" / "skills"
+    copied: list[str] = []
+    if not src_root.is_dir():
+        return copied
+    for skill in sorted(src_root.iterdir()):
+        if not skill.is_dir() or skill.name.startswith("."):
+            continue
+        src = skill / "SKILL.md"
+        if not src.is_file():
+            continue
+        dst_dir = dst_root / skill.name
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / "SKILL.md"
+        data = src.read_bytes()
+        if not dst.exists() or dst.read_bytes() != data:
+            dst.write_bytes(data)
+            log.info("synced skill %s -> %s", skill.name, dst)
+        copied.append(skill.name)
+    return copied
+
+
 def ensure_mcps(
     workspace: Path,
     *,
     bot_token: str | None = None,
     user_token: str | None = None,
 ) -> None:
+    sync_cursor_skills(workspace)
     mcp_path = workspace / ".cursor" / "mcp.json"
     mcp_path.parent.mkdir(parents=True, exist_ok=True)
 

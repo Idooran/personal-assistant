@@ -299,7 +299,10 @@ _PERSONAL_ONLY_SYSTEM_PROMPT = (
     "group. Task snoozes: call snooze_task (number or title from the last "
     "reminder, until=YYYY-MM-DD) or unsnooze_task. The file is "
     "bot/data/task_memory.json. A snooze hides the task through that date; "
-    "the next Saturday note brings it back.\n"
+    "the next Saturday note brings it back. Shared family tasks use "
+    "add_task, list_tasks, complete_task, and snooze_task against the Tasks "
+    "database only (see `.cursor/skills/shared-tasks/SKILL.md`). A chat in "
+    "WHATSAPP_TASKS_ONLY_GROUPS is locked in code to those tools.\n"
     "\n"
     "Now, the user request follows:\n"
     "---\n"
@@ -373,8 +376,11 @@ def _parse_mdc_rule(path: Path) -> tuple[bool, str]:
     return always_apply, body.strip()
 
 
-def _load_mcp_servers_for_sdk(workspace: Path) -> list[Any]:
+def _load_mcp_servers_for_sdk(
+    workspace: Path, tool_policy: str | None = None
+) -> list[Any]:
     """Convert ``.cursor/mcp.json`` stdio entries to Antigravity SDK configs."""
+    from .tool_policy import TASKS_ONLY, overlay_mcp_env
     from google.antigravity import types as ag_types
 
     mcp_path = workspace / ".cursor" / "mcp.json"
@@ -397,10 +403,11 @@ def _load_mcp_servers_for_sdk(workspace: Path) -> list[Any]:
             continue
         args = [str(a) for a in (spec.get("args") or [])]
         env_raw = spec.get("env")
-        env: dict[str, str] = (
+        env: dict[str, str] = overlay_mcp_env(
             {str(k): str(v) for k, v in env_raw.items()}
             if isinstance(env_raw, dict)
-            else {}
+            else {},
+            tool_policy,
         )
         # Ensure `python -m bot.*` MCPs (uri-assistant-self, mcp-gateway)
         # resolve the `bot` package regardless of localharness's cwd.
@@ -410,14 +417,17 @@ def _load_mcp_servers_for_sdk(workspace: Path) -> list[Any]:
             env["PYTHONPATH"] = (
                 f"{ws_str}{os.pathsep}{existing_py}" if existing_py else ws_str
             )
-        out.append(
-            ag_types.McpStdioServer(
-                name=str(name),
-                command=command,
-                args=args,
-                env=env,
-            )
-        )
+        kwargs: dict[str, Any] = {
+            "name": str(name),
+            "command": command,
+            "args": args,
+            "env": env,
+        }
+        # Tasks-only turns cannot view_file, which the SDK otherwise uses to
+        # read MCP schemas. Eager-load the two local servers instead.
+        if tool_policy == TASKS_ONLY:
+            kwargs["force_all_tools_eager"] = True
+        out.append(ag_types.McpStdioServer(**kwargs))
     return out
 
 
@@ -438,12 +448,15 @@ _PERSONAL_LEAN_BEHAVIOR = (
     "  * Sensitive PII (IDs/cards/passwords): `.cursor/private-context.md` (never echo unsolicited or copy to rules).\n"
     "  * MCP account/re-auth details: `.cursor/rules/mcp-accounts.mdc`.\n"
     "  * Full project/ongoing context: `.cursor/rules/personal-assistant-context.mdc`.\n"
-    "  * Domain workflows: `.cursor/skills/<name>/SKILL.md` (aliexpress-cart, grocery-basket, text-to-speech, "
-    "transcribe-audio, calendar-triage, expense-tracking, iherb, travel-planning)."
+    "  * Domain workflows: `.cursor/skills/<name>/SKILL.md` (shared-tasks, aliexpress-cart, grocery-basket, text-to-speech, "
+    "transcribe-audio, calendar-triage, expense-tracking, iherb, travel-planning). "
+    "Family tasks: add_task / list_tasks / complete_task / snooze_task on the Tasks database only."
 )
 
 
-def _build_antigravity_system_instructions(workspace: Path) -> Any:
+def _build_antigravity_system_instructions(
+    workspace: Path, tool_policy: str | None = None
+) -> Any:
     """Build lean ``TemplatedSystemInstructions`` with on-demand doc pointers.
 
     On PERSONAL_ONLY_MODE we avoid dumping 27KB of work-heavy/re-auth `.mdc`
@@ -468,6 +481,23 @@ def _build_antigravity_system_instructions(workspace: Path) -> Any:
                     content=cleaned,
                 )
             )
+
+    from .tool_policy import TASKS_ONLY
+
+    if tool_policy == TASKS_ONLY:
+        sections.append(
+            ag_types.SystemInstructionSection(
+                title="Tasks-only chat",
+                content=(
+                    "This WhatsApp chat is tasks-only. The runtime refuses every "
+                    "tool except add_task, list_tasks, complete_task, snooze_task, "
+                    "unsnooze_task, list_task_snoozes, and Notion calls that stay "
+                    "inside the Tasks database. Do not try shell, files, Gmail, "
+                    "calendar, shopping, payments, or schedule_task. If a tool "
+                    "returns ERROR, tell the chat and stop."
+                ),
+            )
+        )
 
     personal_flag = os.environ.get("PERSONAL_ONLY_MODE", "").strip().lower()
     if personal_flag in {"1", "true", "yes", "on"}:
@@ -560,18 +590,32 @@ def _antigravity_save_dir(workspace: Path) -> Path:
     return save_dir
 
 
+def _tasks_only_policies(policy_api, servers):
+    """Alias so tests can see the tasks-only Antigravity rules are wired here."""
+    from .tool_policy import build_tasks_only_policy_rules
+
+    return build_tasks_only_policy_rules(policy_api, servers)
+
+
 def _build_antigravity_config(
-    *, chat_id: str | None, model: str, workspace: Path
+    *,
+    chat_id: str | None,
+    model: str,
+    workspace: Path,
+    tool_policy: str | None = None,
 ) -> Any:
     """Construct ``LocalAgentConfig`` matching the assistant's workspace, MCPs, and rules."""
     import google.antigravity as ag
     from google.antigravity import hooks as ag_hooks
     from google.antigravity import types as ag_types
 
+    from .tool_policy import TASKS_ONLY, TASKS_ONLY_BUILTIN_NAMES
+
     model_target = _build_antigravity_model_target(model)
-    mcp_servers = _load_mcp_servers_for_sdk(workspace)
-    sys_instructions = _build_antigravity_system_instructions(workspace)
+    mcp_servers = _load_mcp_servers_for_sdk(workspace, tool_policy)
+    sys_instructions = _build_antigravity_system_instructions(workspace, tool_policy)
     save_dir = _antigravity_save_dir(workspace)
+    tasks_only = tool_policy == TASKS_ONLY
 
     skills_dir = workspace / ".cursor" / "skills"
     skills_paths = [str(skills_dir)] if skills_dir.is_dir() else None
@@ -579,34 +623,53 @@ def _build_antigravity_config(
     # Allow access to workspace plus $HOME (WhatsApp bridge media store,
     # Gmail/Calendar credentials, external helper repos).
     workspaces = [str(workspace)]
-    home_str = str(Path.home())
-    if home_str not in workspaces:
-        workspaces.append(home_str)
+    if not tasks_only:
+        home_str = str(Path.home())
+        if home_str not in workspaces:
+            workspaces.append(home_str)
 
-    disabled_tools = [
-        ag_types.BuiltinTools.INVOKE_SUBAGENT,
-        ag_types.BuiltinTools.RUN_WORKFLOW,
-        ag_types.BuiltinTools.ASK_QUESTION,
-        ag_types.BuiltinTools.SCHEDULE,
-        ag_types.BuiltinTools.GENERATE_IMAGE,
-        ag_types.BuiltinTools.FIND_FILE,
-        ag_types.BuiltinTools.SEARCH_DIR,
-    ]
-    kwargs: dict[str, Any] = {
-        "models": [model_target],
-        "system_instructions": sys_instructions,
-        "capabilities": ag.CapabilitiesConfig(
+    if tasks_only:
+        enabled_tools = [
+            tool
+            for tool in ag_types.BuiltinTools
+            if tool.value in TASKS_ONLY_BUILTIN_NAMES
+        ]
+        capabilities = ag.CapabilitiesConfig(
+            enable_subagents=False,
+            enabled_tools=enabled_tools,
+            mcp_max_output_bytes=24576,
+            tool_output_truncation_config=ag_types.ToolOutputTruncationConfig(
+                max_tokens=3000,
+            ),
+        )
+        policies = _tasks_only_policies(ag_hooks.policy, mcp_servers)
+    else:
+        disabled_tools = [
+            ag_types.BuiltinTools.INVOKE_SUBAGENT,
+            ag_types.BuiltinTools.RUN_WORKFLOW,
+            ag_types.BuiltinTools.ASK_QUESTION,
+            ag_types.BuiltinTools.SCHEDULE,
+            ag_types.BuiltinTools.GENERATE_IMAGE,
+            ag_types.BuiltinTools.FIND_FILE,
+            ag_types.BuiltinTools.SEARCH_DIR,
+        ]
+        capabilities = ag.CapabilitiesConfig(
             enable_subagents=False,
             disabled_tools=disabled_tools,
             mcp_max_output_bytes=24576,
             tool_output_truncation_config=ag_types.ToolOutputTruncationConfig(
                 max_tokens=3000,
             ),
-        ),
+        )
+        policies = [ag_hooks.policy.allow_all()]
+    kwargs: dict[str, Any] = {
+        "models": [model_target],
+        "system_instructions": sys_instructions,
+        "capabilities": capabilities,
         "compaction_config": ag_types.CompactionConfig(
             token_threshold=120000,
         ),
-        "policies": [ag_hooks.policy.allow_all()],
+        "policies": policies,
         "mcp_servers": mcp_servers or None,
         "workspaces": workspaces,
         "skills_paths": skills_paths,
@@ -722,6 +785,7 @@ async def _run_antigravity_sdk(
         chat_id=chat_id,
         model=model,
         workspace=workspace,
+        tool_policy=params.get("tool_policy"),
     )
 
     blocks_by_step: dict[int, list[str]] = {}
@@ -996,6 +1060,7 @@ async def spawn_agent(
     chat_id: str | None,
     model: str,
     workspace: Path,
+    tool_policy: str | None = None,
 ) -> AgentHandle:
     """Start the configured agent CLI. ``chat_id=None`` mints a fresh chat.
 
@@ -1028,6 +1093,7 @@ async def spawn_agent(
                 "chat_id": chat_id,
                 "model": model,
                 "workspace": workspace,
+                "tool_policy": tool_policy,
             },
         )
         _active_handles.add(handle)
@@ -1055,6 +1121,13 @@ async def spawn_agent(
     # that happens readline() raises LimitOverrunError and the run silently
     # dies. 32 MB is overkill but the buffer is only allocated as data flows,
     # so the cost of a generous cap is essentially zero.
+    sub_env = None
+    if tool_policy:
+        from .tool_policy import overlay_mcp_env
+
+        # Per-subprocess copy. Do not write the policy onto this process,
+        # or a private chat running at the same time would inherit the lock.
+        sub_env = overlay_mcp_env(dict(os.environ), tool_policy)
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -1062,6 +1135,7 @@ async def spawn_agent(
         start_new_session=True,  # own process group → killpg on cancel
         limit=32 * 1024 * 1024,
         cwd=cwd,
+        env=sub_env,
     )
     handle = AgentHandle(proc=proc)
     _active_handles.add(handle)
@@ -1323,7 +1397,14 @@ async def run_agent(
     workspace: Path,
     timeout: float = 60 * 20,
     on_event: EventHandler | None = None,
+    tool_policy: str | None = None,
 ) -> AgentResult:
     """Fire-and-wait helper used by the scheduler (no cancel needed)."""
-    handle = await spawn_agent(prompt, chat_id=chat_id, model=model, workspace=workspace)
+    handle = await spawn_agent(
+        prompt,
+        chat_id=chat_id,
+        model=model,
+        workspace=workspace,
+        tool_policy=tool_policy,
+    )
     return await wait_agent(handle, timeout=timeout, on_event=on_event)

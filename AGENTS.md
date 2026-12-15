@@ -11,6 +11,8 @@ If the user hasn't picked their features yet, start by following [`prompts/01-in
 - **`bot/channel_memory.py`** — Per-group persistent markdown memory (`bot/data/rules/*.md`) with automatic archiving.
 - **`bot/cost_tracker.py` + `scripts/daily_cost_whatsapp.py`** — Per-action `💸 $0.0xx` cost footer on WhatsApp replies + $0 daily 21:00 budget watchdog (`$10/mo` target, `$20/mo` ceiling).
 - **`bot/whatsapp_listener.py`** — Polls WhatsApp bridge SQLite DB, transcribes Hebrew/English voice notes via Gemini Flash (Whisper fallback), auto-resets heavy sessions, and sends clean human-readable errors.
+- **`bot/notion_tasks.py` + `scripts/daily_tasks_whatsapp.py` + `scripts/task_due_whatsapp.py`** — Shared Notion Tasks database (`NOTION_TASKS_DATABASE_ID` only): Saturday 18:00 digest and due reminders, both deterministic ($0, no Gemini). Snoozes live in `bot/data/task_memory.json`.
+- **`bot/tool_policy.py`** — Chats in `WHATSAPP_TASKS_ONLY_GROUPS` (JIDs) may use only task tools. The gateway, the self-MCP, and the Antigravity turn policy enforce that. The owner's private group is not in that list.
 
 ## Quick deploy steps (Linux VM)
 
@@ -42,4 +44,4 @@ If the user hasn't picked their features yet, start by following [`prompts/01-in
 
 ## Hard rules
 - Never commit `.env`, `bot/data/`, credentials, JIDs, phone numbers, or personal PII.
-- Always confirm with the user before placing paid orders, sending emails/messages to other people, or deleting Notion pages.
+- Always confirm with the user before placing paid orders, sending emails/messages to other people, or deleting Notion pages. The Saturday task digest and due reminders posted to the configured family group are standing deliveries, not a new message to someone else. A tasks-only family chat cannot reach Gmail, shopping, or `schedule_task`; that lock is in code (`WHATSAPP_TASKS_ONLY_GROUPS`).
