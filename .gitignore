@@ -16,3 +16,4 @@ finance/secrets.env
 *.db
 *.db-wal
 *.db-shm
+eran-organic-cookies.json

@@ -20,6 +20,7 @@
 | **מכבי שירותי בריאות** | קביעת תורים, בדיקות מעבדה וחידוש מרשמים | [`urh/maccabi-health`](https://github.com/urh/maccabi-health) |
 | **אונטופו (מסעדות)** | חיפוש והזמנת מקומות במסעדות בארץ | [`erezd/ontopo-mcp`](https://github.com/erezd/ontopo-mcp) |
 | **AliExpress ו-iHerb** | חיפוש מוצרים (משלוח לישראל בשקלים) והוספה לעגלה | כלול כאן (`bot/aliexpress_mcp.py`, `bot/iherb_mcp.py`) |
+| **ערן אורגני** | חיפוש, עגלה ומשלוח תוצרת. התשלום בכרטיס ששמור בחשבון, ורק אחרי אישור של הסכום המדויק | כלול כאן (`bot/eran_organic/`, [`guide/eran-organic.md`](guide/eran-organic.md)) |
 | **תמונות מהגן** | מאתר אוטומטית את הילד/ה בקבוצת הגן (Vision דו-שלבי + למידה מ-"לא"), מוודא עם ההורים ומעביר לאלבום המשפחתי | כלול כאן (`bot/gan_photos.py`) |
 | **אופציונלי: אשראי והשקעות** | סקרייפר כרטיסי אשראי ישראליים (Max/Amex/Isracard), מיטב ומסלקה | כלול `finance/` + [`urh/ordernet-mcp`](https://github.com/urh/ordernet-mcp) + [`urh/swiftness-mcp`](https://github.com/urh/swiftness-mcp) *(דשבורד הפרישה האופציונלי יושב בנפרד ב-[`urh/prisha`](https://github.com/urh/prisha))* |
 

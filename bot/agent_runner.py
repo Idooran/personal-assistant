@@ -429,7 +429,7 @@ _PERSONAL_LEAN_BEHAVIOR = (
     "booking/paying for flights/hotels/orders (unless user just confirmed that exact total), or deleting Notion pages.\n"
     "- Accounts & tools (lazy-loaded via `mcp_load`/`mcp_call`): Gmail `gmail-personal` (`you@example.com`) and "
     "`gmail-noa`; Calendar `google-calendar` (`account='personal'`); Notion `notion-personal`; plus shufersal, wolt, "
-    "aliexpress, iherb, maccabi, ontopo, ordernet, whatsapp, flights, hotels, google-maps.\n"
+    "aliexpress, eran-organic, iherb, maccabi, ontopo, ordernet, whatsapp, flights, hotels, google-maps.\n"
     "- Tool efficiency (important for latency & API cost): batch related DB/file/MCP inspections into a SINGLE "
     "script or parallel tool calls instead of running many tiny sequential `run_command` / `view_file` steps; "
     "keep command stdout concise (print summaries/aggregates, not raw dumps); only edit channel-memory files "
@@ -438,7 +438,7 @@ _PERSONAL_LEAN_BEHAVIOR = (
     "  * Sensitive PII (IDs/cards/passwords): `.cursor/private-context.md` (never echo unsolicited or copy to rules).\n"
     "  * MCP account/re-auth details: `.cursor/rules/mcp-accounts.mdc`.\n"
     "  * Full project/ongoing context: `.cursor/rules/personal-assistant-context.mdc`.\n"
-    "  * Domain workflows: `.cursor/skills/<name>/SKILL.md` (aliexpress-cart, grocery-basket, text-to-speech, "
+    "  * Domain workflows: `.cursor/skills/<name>/SKILL.md` (aliexpress-cart, eran-organic, grocery-basket, text-to-speech, "
     "transcribe-audio, calendar-triage, expense-tracking, iherb, travel-planning)."
 )
 
