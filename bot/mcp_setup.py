@@ -82,6 +82,7 @@ MANAGED_MCP_NAMES: frozenset[str] = frozenset({
     "google-maps",
     "ontopo",
     "aliexpress",
+    "eran-organic",
     "iherb",
     "ordernet",
     "wolt",
@@ -90,6 +91,7 @@ MANAGED_MCP_NAMES: frozenset[str] = frozenset({
 # One short clause for the system prompt. Not tool schemas.
 MCP_BLURBS: dict[str, str] = {
     "aliexpress": "search and cart",
+    "eran-organic": "Eran Organic produce",
     "iherb": "iHerb search, Israel only",
     "wolt": "grocery search and order",
     "gmail-personal": "the user's mail",
@@ -352,6 +354,26 @@ def ensure_mcps(
             desired["iherb"] = {
                 "command": sys.executable,
                 "args": ["-m", "bot.iherb_mcp"],
+            }
+        # Personal produce shop. Registered only when both credentials are
+        # set, and never in work-only mode (this block) or the tasks-only
+        # allow-list. The child does not inherit the service environment, so
+        # the mode-600 catalog entry carries just these values.
+        eran_email = os.environ.get("ERAN_ORGANIC_EMAIL", "").strip()
+        eran_password = os.environ.get("ERAN_ORGANIC_PASSWORD", "").strip()
+        eran_mod = workspace / "bot" / "eran_organic" / "__main__.py"
+        if eran_email and eran_password and eran_mod.exists():
+            desired["eran-organic"] = {
+                "command": sys.executable,
+                "args": ["-m", "bot.eran_organic"],
+                "env": {
+                    "ERAN_ORGANIC_EMAIL": eran_email,
+                    "ERAN_ORGANIC_PASSWORD": eran_password,
+                    "ERAN_ORGANIC_COOKIE_FILE": os.environ.get(
+                        "ERAN_ORGANIC_COOKIE_FILE",
+                        "/srv/secure/bot/eran-organic/cookies.json",
+                    ),
+                },
             }
         wolt_order = Path(os.environ.get(
             "WOLT_ORDER_MCP_DIR",

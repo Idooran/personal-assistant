@@ -25,3 +25,7 @@ After they agree to one store and one exact total, call `wolt_place_order` with 
 ## Shufersal
 
 For dry goods, or when they ask to compare with Shufersal, call `mcp_call` on server `shufersal`, tool `search_products`, once per product. Say that this is Shufersal's price and that delivery is a scheduled window, not half an hour. Add to the Shufersal cart only after they pick the items. Do not check out unless they just agreed to that total.
+
+## Eran Organic
+
+Organic produce from ערן אורגני uses the `eran-organic` server. Follow `skills/eran-organic/SKILL.md`. Show the checkout review and wait for a yes to that exact total before `eran_place_order`.

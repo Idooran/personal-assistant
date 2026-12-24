@@ -49,6 +49,7 @@ Help me connect the following daily-errand integrations to my assistant's lazy-l
 - **Shufersal** (grocery cart + editing existing orders): wire local Shufersal MCP + add a skill rule that NEVER clicks checkout/pay without my explicit confirmation of the exact total.
 - **Wolt** (food & quick groceries): wire Wolt MCP + never ask for my Google password (use session cookie/token stored in `chmod 600` file) and confirm exact total before ordering.
 - **AliExpress / iHerb**: cart search & add-to-cart helper preferring free shipping to Israel and showing prices in ILS.
+- **Eran Organic** (ערן אורגני produce): built in at `bot/eran_organic/`. Set `ERAN_ORGANIC_EMAIL` and `ERAN_ORGANIC_PASSWORD`. Pay only with the card already saved on the account, and only after an explicit yes to the exact checkout total.
 
 For every integration I pick, add a short 1-line pointer to the system prompt (do NOT dump full docs into the system prompt) and put detailed instructions in `.cursor/skills/<name>/SKILL.md` so tokens stay low.
 ```
