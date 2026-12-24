@@ -30,6 +30,22 @@ log = logging.getLogger("bot.whatsapp_only")
 async def _main() -> None:
     cfg = load_config()
     setup_logging(cfg.log_level)
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    # Zero-AI relay: poll WhatsApp, POST matching messages to GROK_WEBHOOK_URL,
+    # and accept authenticated /reply callbacks. No MCP, scheduler, or LLM.
+    if cfg.agent_cli == "relay":
+        from .whatsapp_relay import run_relay
+
+        log.info("starting whatsapp relay mode ($0 AI cost)")
+        await run_relay(cfg, stop)
+        log.info("bye")
+        return
+
     log.info(
         "starting whatsapp-only listener (workspace=%s, groups=%s, trigger=%r)",
         cfg.workspace, list(cfg.whatsapp_groups), cfg.whatsapp_trigger,
@@ -42,11 +58,6 @@ async def _main() -> None:
     ensure_self_mcp(cfg.workspace)
 
     db = DB(cfg.db_path)
-
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
 
     listener = WhatsAppListener(cfg, db)
     # Listener returns on stop; the scheduler loops forever, so cancel it once
