@@ -91,12 +91,13 @@ class Config:
     # the sweep entirely (the message-triggered approve still works).
     auto_approve_sweep_interval_sec: float
     slack_workspace_subdomain: str
-    # Which CLI to spawn per request: ``cursor-agent`` (Kamatera personal box,
-    # default) or ``claude`` (Azure work box). Both consume an effectively
-    # identical stream-json wire format, so ``bot/agent_runner.py`` just
-    # branches on the binary + flag shape. Set via the ``BOT_AGENT_CLI`` env
-    # var in ``/etc/uri-assistant.env``. When set to ``claude``, the model
-    # defaults in ``load_config`` switch too — the cursor-agent name
+    # Which engine to run per request: ``cursor-agent`` (Kamatera personal box,
+    # default), ``claude`` (Azure work box), ``antigravity`` (Gemini SDK), or
+    # ``relay`` (zero-AI WhatsApp → webhook forwarder; see bot/whatsapp_relay.py).
+    # CLI engines consume an effectively identical stream-json wire format, so
+    # ``bot/agent_runner.py`` just branches on the binary + flag shape. Set via
+    # the ``BOT_AGENT_CLI`` env var. When set to ``claude``, the model defaults
+    # in ``load_config`` switch too — the cursor-agent name
     # ``claude-opus-4-7-thinking-max`` is not a valid Claude CLI model id.
     # Default placed at the end of the dataclass so existing Config(...)
     # call sites (notably the unit tests) keep working without churn.
