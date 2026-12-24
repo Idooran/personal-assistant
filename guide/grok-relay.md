@@ -25,6 +25,14 @@ WHATSAPP_RELAY_ALWAYS_JIDS=120000000000000001@g.us
 # Leave empty to forward every allowlisted message.
 WHATSAPP_RELAY_TRIGGER_NAMES=Grok,גרוק
 
+# Optional sender allowlist. Leave unset or empty to keep today's behavior:
+# every sender in an allowlisted chat is eligible. When set, only these
+# phones / JIDs / LIDs are forwarded. Israeli 05... numbers normalize to 972...
+# so 0500000001, +972500000001, 972500000001, and 972500000001@s.whatsapp.net
+# all match. If a group stores a sender as a LID, add that LID too
+# (bare digits or 12345678901234@lid).
+WHATSAPP_RELAY_ALLOWED_SENDERS=0500000001,972500000002
+
 # Short-term context attached to each webhook POST.
 # 0 disables recent_messages (the field is sent as []).
 WHATSAPP_RELAY_CONTEXT_MESSAGES=10
@@ -66,6 +74,8 @@ Both modes run together.
 | Shared group / DM | JID in `ALLOWED_JIDS` only | Only messages that invoke a `WHATSAPP_RELAY_TRIGGER_NAMES` name |
 | Any other chat | not in `ALLOWED_JIDS` | Nothing |
 
+If `WHATSAPP_RELAY_ALLOWED_SENDERS` is set, the rows above still apply, and a message is forwarded only when its sender matches that list. Other people in the same allowlisted group are ignored. Leave the variable unset or empty to allow every sender in those chats.
+
 Name matching is case-insensitive and works in Hebrew and English. Examples that match trigger `Grok` / `גרוק`:
 
 - `Grok what's the weather`
@@ -76,6 +86,30 @@ Name matching is case-insensitive and works in Hebrew and English. Examples that
 A longer word that merely contains the name (`Grokbot`) does not match.
 
 The relay never forwards its own outbound replies, including messages sent through `/reply`. Messages you type on the same WhatsApp account are still eligible, because the bridge marks those `is_from_me=1` as well.
+
+## Sender allowlist
+
+`WHATSAPP_RELAY_ALLOWED_SENDERS` is a comma-separated list of phone numbers, JIDs, or WhatsApp LIDs. Placeholders only:
+
+```bash
+WHATSAPP_RELAY_ALLOWED_SENDERS=0500000001,972500000002,+972-50-000-0003,972500000004@s.whatsapp.net,12345678901234@lid
+```
+
+Normalization:
+
+- Whitespace is trimmed. A JID domain is lowercased.
+- Phone / `@s.whatsapp.net` values drop `+`, spaces, dashes, parentheses, the domain, and a `:device` suffix (`972500000001:12@s.whatsapp.net` matches `972500000001`).
+- A 10-digit Israeli mobile starting with `05` becomes `972` plus the rest without the leading `0`. So `0500000001`, `+972500000001`, `972500000001`, and `972500000001@s.whatsapp.net` are the same sender.
+- An `@lid` entry matches that LID exactly after stripping a `:device` suffix. The live `whatsapp-mcp` bridge often stores `messages.sender` as the JID user part only (`972500000001` or the bare LID digits, no domain). A configured `12345678901234@lid` therefore also matches a row whose `sender` is `12345678901234`. History-sync rows may store the full `...@lid` or `...@s.whatsapp.net` value, including a device suffix; those match too.
+
+Caveats from how the bridge stores `sender` and `is_from_me`:
+
+- Live inbound rows use `msg.Info.Sender.User`, so the domain is usually missing. History sync can store a full participant JID (`...@s.whatsapp.net` or `...@lid`).
+- Messages you type on the linked WhatsApp account are `is_from_me=1`. The relay still treats those as eligible (same as before); the loop guard, not `is_from_me`, blocks the bot's own `/reply` echoes. When the sender allowlist is set, those owner-typed rows pass only if the stored `sender` matches. Live rows usually store the linked account's number; history rows for `is_from_me` store that account's user part. Put your own number in `WHATSAPP_RELAY_ALLOWED_SENDERS` if you want messages typed on that phone to be forwarded.
+- If `sender` is empty, a non-empty allowlist drops the row. The relay does not treat `is_from_me=1` as a bypass.
+- When the allowlist is set, `recent_messages` also omits other people's texts so blocked senders are not forwarded as context.
+
+Dropped rows are logged at info with `message_id` and `chat_jid` only.
 
 ## Webhook payload
 

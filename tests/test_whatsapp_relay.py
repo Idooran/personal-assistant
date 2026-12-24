@@ -20,8 +20,11 @@ from bot.whatsapp_relay import (
     jid_allowed,
     load_relay_config,
     message_matches_trigger,
+    normalize_sender_identity,
+    parse_allowed_senders,
     parse_reply_payload,
     resolve_context_mode,
+    sender_is_allowed,
     should_forward_message,
     tokens_equal,
     validate_relay_config,
@@ -31,6 +34,11 @@ GROUP_ALWAYS = "120000000000000001@g.us"
 GROUP_NAMED = "120000000000000002@g.us"
 GROUP_OTHER = "120000000000000099@g.us"
 DM_ALLOWED = "15551234567@s.whatsapp.net"
+SENDER_A_LOCAL = "0500000001"
+SENDER_A_E164 = "972500000001"
+SENDER_B_E164 = "972500000002"
+SENDER_OTHER = "972500000099"
+SENDER_LID = "12345678901234"
 WEBHOOK_SECRET = "test-webhook-secret-value"
 REPLY_TOKEN = "test-reply-token-value"
 WEBHOOK_URL = "https://example.test/hooks/grok"
@@ -206,6 +214,74 @@ class AllowlistAndRoutingTests(unittest.TestCase):
             rcfg = load_relay_config()
         self.assertEqual(rcfg.always_jids, frozenset({GROUP_NAMED}))
         self.assertNotIn(GROUP_OTHER, rcfg.always_jids)
+
+
+class SenderAllowlistTests(unittest.TestCase):
+    def test_unset_or_empty_allows_every_sender(self) -> None:
+        self.assertTrue(sender_is_allowed(SENDER_OTHER, frozenset()))
+        self.assertTrue(sender_is_allowed("", frozenset()))
+        self.assertEqual(parse_allowed_senders(""), frozenset())
+        self.assertEqual(parse_allowed_senders("  ,  "), frozenset())
+
+    def test_israeli_and_jid_forms_normalize_together(self) -> None:
+        allowed = parse_allowed_senders(SENDER_A_LOCAL)
+        variants = (
+            SENDER_A_LOCAL,
+            "+972500000001",
+            "972500000001",
+            "972500000001@s.whatsapp.net",
+            "972500000001:12@s.whatsapp.net",
+            "+972-50-000-0001",
+            " 050-000-0001 ",
+        )
+        for sender in variants:
+            self.assertTrue(
+                sender_is_allowed(sender, allowed),
+                msg=f"expected {sender!r} to match {SENDER_A_LOCAL}",
+            )
+        self.assertEqual(
+            normalize_sender_identity(SENDER_A_LOCAL),
+            ("phone", SENDER_A_E164),
+        )
+        self.assertFalse(sender_is_allowed(SENDER_OTHER, allowed))
+        self.assertFalse(sender_is_allowed(f"{SENDER_OTHER}@s.whatsapp.net", allowed))
+
+    def test_lid_senders_match_with_or_without_domain(self) -> None:
+        allowed = parse_allowed_senders(f"{SENDER_LID}@lid")
+        self.assertTrue(sender_is_allowed(f"{SENDER_LID}@lid", allowed))
+        self.assertTrue(sender_is_allowed(f"{SENDER_LID}:7@lid", allowed))
+        self.assertTrue(sender_is_allowed(SENDER_LID, allowed))
+        self.assertFalse(sender_is_allowed(f"{SENDER_A_E164}@lid", allowed))
+        self.assertFalse(sender_is_allowed(SENDER_A_E164, allowed))
+
+    def test_empty_sender_does_not_match_nonempty_allowlist(self) -> None:
+        allowed = parse_allowed_senders(SENDER_A_LOCAL)
+        self.assertFalse(sender_is_allowed("", allowed))
+        self.assertFalse(sender_is_allowed("   ", allowed))
+
+    def test_load_relay_config_reads_allowed_senders(self) -> None:
+        env = {
+            "WHATSAPP_RELAY_ALLOWED_JIDS": GROUP_ALWAYS,
+            "WHATSAPP_RELAY_ALLOWED_SENDERS": f"{SENDER_A_LOCAL},{SENDER_B_E164}@s.whatsapp.net",
+            "GROK_WEBHOOK_URL": WEBHOOK_URL,
+            "GROK_WEBHOOK_SECRET": WEBHOOK_SECRET,
+            "WHATSAPP_BRIDGE_REPLY_TOKEN": REPLY_TOKEN,
+        }
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, env, clear=False):
+            rcfg = load_relay_config()
+        self.assertEqual(
+            rcfg.allowed_senders,
+            frozenset({f"p:{SENDER_A_E164}", f"p:{SENDER_B_E164}"}),
+        )
+
+        env_empty = dict(env)
+        env_empty["WHATSAPP_RELAY_ALLOWED_SENDERS"] = ""
+        with patch.dict(os.environ, env_empty, clear=False):
+            rcfg_empty = load_relay_config()
+        self.assertEqual(rcfg_empty.allowed_senders, frozenset())
 
 
 class LoopGuardTests(unittest.TestCase):
@@ -393,6 +469,152 @@ class InboundPollTests(unittest.IsolatedAsyncioTestCase):
         await self.relay.poll_once()
         texts = [item["json"]["text"] for item in self.posted]
         self.assertEqual(texts, ["owner follow-up"])
+
+    async def test_empty_sender_allowlist_forwards_any_sender(self) -> None:
+        _insert_message(
+            self.db,
+            msg_id="any-1",
+            chat_jid=GROUP_ALWAYS,
+            content="from anyone",
+            sender=f"{SENDER_OTHER}@s.whatsapp.net",
+        )
+        await self.relay.poll_once()
+        self.assertEqual([item["json"]["text"] for item in self.posted], ["from anyone"])
+
+    async def test_sender_allowlist_blocks_other_people_in_always_group(self) -> None:
+        self.relay.rcfg = _cfg(
+            self.tmp,
+            allowed_senders=parse_allowed_senders(f"{SENDER_A_LOCAL},{SENDER_B_E164}"),
+        )
+        _insert_message(
+            self.db,
+            msg_id="ok-local",
+            chat_jid=GROUP_ALWAYS,
+            content="from local form",
+            sender=SENDER_A_LOCAL,
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="ok-jid",
+            chat_jid=GROUP_ALWAYS,
+            content="from jid form",
+            sender=f"{SENDER_A_E164}:12@s.whatsapp.net",
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="ok-plus",
+            chat_jid=GROUP_ALWAYS,
+            content="from plus form",
+            sender="+972500000002",
+            timestamp="2026-12-24 10:00:03+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="blocked-always",
+            chat_jid=GROUP_ALWAYS,
+            content="stranger in family group",
+            sender=f"{SENDER_OTHER}@s.whatsapp.net",
+            timestamp="2026-12-24 10:00:04+00:00",
+        )
+        await self.relay.poll_once()
+        texts = [item["json"]["text"] for item in self.posted]
+        self.assertEqual(texts, ["from local form", "from jid form", "from plus form"])
+        self.assertNotIn("stranger in family group", texts)
+
+    async def test_sender_allowlist_blocks_named_group_even_with_trigger(self) -> None:
+        self.relay.rcfg = _cfg(
+            self.tmp,
+            allowed_senders=parse_allowed_senders(SENDER_A_E164),
+        )
+        _insert_message(
+            self.db,
+            msg_id="named-ok",
+            chat_jid=GROUP_NAMED,
+            content="Grok from allowed sender",
+            sender=f"{SENDER_A_E164}@s.whatsapp.net",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="named-blocked",
+            chat_jid=GROUP_NAMED,
+            content="Grok from stranger",
+            sender=SENDER_OTHER,
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="named-no-trigger",
+            chat_jid=GROUP_NAMED,
+            content="hello from allowed sender",
+            sender=SENDER_A_LOCAL,
+            timestamp="2026-12-24 10:00:03+00:00",
+        )
+        await self.relay.poll_once()
+        texts = [item["json"]["text"] for item in self.posted]
+        self.assertEqual(texts, ["Grok from allowed sender"])
+
+    async def test_sender_allowlist_matches_lid_rows(self) -> None:
+        self.relay.rcfg = _cfg(
+            self.tmp,
+            allowed_senders=parse_allowed_senders(f"{SENDER_LID}@lid"),
+        )
+        _insert_message(
+            self.db,
+            msg_id="lid-full",
+            chat_jid=GROUP_ALWAYS,
+            content="lid with domain",
+            sender=f"{SENDER_LID}@lid",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="lid-bare",
+            chat_jid=GROUP_ALWAYS,
+            content="lid bare digits",
+            sender=SENDER_LID,
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="lid-other",
+            chat_jid=GROUP_ALWAYS,
+            content="other lid",
+            sender="12345678909999@lid",
+            timestamp="2026-12-24 10:00:03+00:00",
+        )
+        await self.relay.poll_once()
+        texts = [item["json"]["text"] for item in self.posted]
+        self.assertEqual(texts, ["lid with domain", "lid bare digits"])
+
+    async def test_from_me_row_needs_linked_account_on_allowlist(self) -> None:
+        self.relay.rcfg = _cfg(
+            self.tmp,
+            allowed_senders=parse_allowed_senders(SENDER_A_E164),
+        )
+        _insert_message(
+            self.db,
+            msg_id="owner-allowed",
+            chat_jid=GROUP_ALWAYS,
+            content="owner typed this",
+            sender=SENDER_A_E164,
+            is_from_me=1,
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="owner-empty-sender",
+            chat_jid=GROUP_ALWAYS,
+            content="owner with empty sender",
+            sender="",
+            is_from_me=1,
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        await self.relay.poll_once()
+        texts = [item["json"]["text"] for item in self.posted]
+        self.assertEqual(texts, ["owner typed this"])
 
 
 class RecentMessagesTests(unittest.IsolatedAsyncioTestCase):
@@ -594,6 +816,40 @@ class RecentMessagesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot_rows), 1)
         self.assertEqual(bot_rows[0]["text"], "pong from bot")
         self.assertEqual(bot_rows[0]["sender"], "bot")
+
+    async def test_recent_messages_omit_blocked_senders(self) -> None:
+        relay = self._relay(
+            allowed_senders=parse_allowed_senders(SENDER_A_E164),
+        )
+        _insert_message(
+            self.db,
+            msg_id="ctx-ok",
+            chat_jid=GROUP_ALWAYS,
+            content="allowed earlier",
+            sender=SENDER_A_LOCAL,
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="ctx-blocked",
+            chat_jid=GROUP_ALWAYS,
+            content="blocked earlier",
+            sender=SENDER_OTHER,
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="ctx-now",
+            chat_jid=GROUP_ALWAYS,
+            content="allowed now",
+            sender=f"{SENDER_A_E164}@s.whatsapp.net",
+            timestamp="2026-12-24 10:00:03+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual([p["json"]["text"] for p in self.posted], ["allowed earlier", "allowed now"])
+        recent = self.posted[-1]["json"]["recent_messages"]
+        self.assertEqual([m["text"] for m in recent], ["allowed earlier"])
+        self.assertNotIn("blocked earlier", [m["text"] for m in recent])
 
 
 class ReplyEndpointTests(unittest.IsolatedAsyncioTestCase):

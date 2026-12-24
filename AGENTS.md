@@ -11,7 +11,7 @@ If the user hasn't picked their features yet, start by following [`prompts/01-in
 - **`bot/channel_memory.py`** — Per-group persistent markdown memory (`bot/data/rules/*.md`) with automatic archiving.
 - **`bot/cost_tracker.py` + `scripts/daily_cost_whatsapp.py`** — Per-action `💸 $0.0xx` cost footer on WhatsApp replies + $0 daily 21:00 budget watchdog (`$10/mo` target, `$20/mo` ceiling).
 - **`bot/whatsapp_listener.py`** — Polls WhatsApp bridge SQLite DB, transcribes Hebrew/English voice notes via Gemini Flash (Whisper fallback), auto-resets heavy sessions, and sends clean human-readable errors.
-- **`bot/whatsapp_relay.py`** — `$0` relay mode (`BOT_AGENT_CLI=relay`): allowlisted WhatsApp chats → `GROK_WEBHOOK_URL`, plus authenticated localhost `POST /reply`. Always-forward groups and name-triggered groups both work. See `guide/grok-relay.md`.
+- **`bot/whatsapp_relay.py`** — `$0` relay mode (`BOT_AGENT_CLI=relay`): allowlisted WhatsApp chats → `GROK_WEBHOOK_URL`, plus authenticated localhost `POST /reply`. Always-forward groups and name-triggered groups both work. Optional `WHATSAPP_RELAY_ALLOWED_SENDERS` restricts which phones / JIDs / LIDs are forwarded. See `guide/grok-relay.md`.
 
 ## Quick deploy steps (Linux VM)
 

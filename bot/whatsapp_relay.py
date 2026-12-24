@@ -11,6 +11,9 @@ Inbound routing (both modes together):
   - ``WHATSAPP_RELAY_TRIGGER_NAMES`` — for allowlisted chats *not* in the
     always-forward set, only messages that invoke one of these names are
     forwarded. If this list is empty, every allowlisted message is forwarded.
+  - ``WHATSAPP_RELAY_ALLOWED_SENDERS`` — optional sender allowlist. When unset
+    or empty, every sender in an allowlisted chat is eligible. When set, only
+    matching phones / JIDs / LIDs are forwarded.
 
 Outbound: a localhost HTTP server accepts authenticated ``POST /reply`` and
 sends through the same bridge ``/send`` API the rest of the bot uses.
@@ -62,6 +65,9 @@ CONTEXT_MODES = frozenset({"auto", "bot_only", "all"})
 # Hebrew block + Unicode word chars. Used so a trigger name is a whole token,
 # not a substring of a longer word ("Grok" must not match "Grokbot").
 _TOKEN_CHAR = r"0-9A-Za-z_\u0590-\u05FF"
+_PHONE_PUNCT = re.compile(r"[\s+\-().]")
+_DEVICE_SUFFIX = re.compile(r":\d+$")
+_PHONE_DOMAINS = frozenset({"", "s.whatsapp.net", "c.us"})
 
 
 def _csv_set(raw: str) -> frozenset[str]:
@@ -114,6 +120,84 @@ def extract_bearer(header_value: str | None) -> str:
 def jid_allowed(chat_jid: str, allowed: Iterable[str]) -> bool:
     jid = (chat_jid or "").strip()
     return bool(jid) and jid in set(allowed)
+
+
+def normalize_sender_identity(raw: str) -> tuple[str, str] | None:
+    """Return ``("phone", digits)`` or ``("lid", lid_user)``, or None.
+
+    Phone / ``@s.whatsapp.net`` values drop ``+``, spaces, dashes, parentheses,
+    the ``@s.whatsapp.net`` domain, and a ``:device`` suffix. A 10-digit Israeli
+    mobile starting with ``05`` becomes ``972`` plus the number without the
+    leading ``0``, so ``0500000001`` and ``+972500000001`` match.
+
+    ``@lid`` values keep the LID user part (device suffix stripped) and are
+    matched exactly. Bare digits with no domain are treated as phones here;
+    ``sender_is_allowed`` also compares those digits to configured LID users
+    because the live whatsapp-mcp bridge stores ``Sender.User`` only.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    user, sep, domain = text.partition("@")
+    user = _DEVICE_SUFFIX.sub("", user.strip())
+    domain = domain.strip().lower() if sep else ""
+    if not user:
+        return None
+    if domain == "lid":
+        return ("lid", user)
+    if domain not in _PHONE_DOMAINS:
+        return None
+    digits = _PHONE_PUNCT.sub("", user)
+    if not digits.isdigit():
+        return None
+    if len(digits) == 10 and digits.startswith("05"):
+        digits = "972" + digits[1:]
+    return ("phone", digits)
+
+
+def parse_allowed_senders(raw: str) -> frozenset[str]:
+    """Parse ``WHATSAPP_RELAY_ALLOWED_SENDERS`` into canonical ``p:`` / ``l:`` keys."""
+    out: set[str] = set()
+    skipped = 0
+    for part in (raw or "").replace("\n", ",").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        ident = normalize_sender_identity(item)
+        if ident is None:
+            skipped += 1
+            continue
+        kind, value = ident
+        out.add(("l:" if kind == "lid" else "p:") + value)
+    if skipped:
+        log.warning(
+            "WHATSAPP_RELAY_ALLOWED_SENDERS skipped %d unreadable entr%s",
+            skipped,
+            "y" if skipped == 1 else "ies",
+        )
+    return frozenset(out)
+
+
+def sender_is_allowed(sender: str, allowed_senders: Iterable[str]) -> bool:
+    """True when the sender allowlist is empty or ``sender`` matches an entry.
+
+    An empty ``sender`` never matches a non-empty allowlist. ``is_from_me=1``
+    rows are not exempt: the bridge stores the linked account on those rows,
+    so that number (or LID) must be listed if owner-typed messages should pass.
+    """
+    allowed = {item for item in allowed_senders if item}
+    if not allowed:
+        return True
+    ident = normalize_sender_identity(sender)
+    if ident is None:
+        return False
+    kind, value = ident
+    if kind == "lid":
+        return f"l:{value}" in allowed
+    if f"p:{value}" in allowed:
+        return True
+    # Live bridge rows often persist a LID as bare digits with no @lid domain.
+    return f"l:{value}" in allowed
 
 
 def is_group_jid(chat_jid: str) -> bool:
@@ -210,6 +294,7 @@ class RelayConfig:
     first_run_lookback_hours: float = 0.0
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
     context_mode: str = DEFAULT_CONTEXT_MODE
+    allowed_senders: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def state_path(self) -> Path:
@@ -317,6 +402,9 @@ def load_relay_config(cfg: Config | None = None) -> RelayConfig:
         first_run_lookback_hours=lookback,
         context_messages=context_messages,
         context_mode=context_mode,
+        allowed_senders=parse_allowed_senders(
+            os.environ.get("WHATSAPP_RELAY_ALLOWED_SENDERS", "")
+        ),
     )
 
 
@@ -818,6 +906,10 @@ class WhatsAppRelay:
             if not text or msg_id == current_id:
                 continue
             is_bot = self._row_is_bot(row)
+            if not is_bot and not sender_is_allowed(
+                str(row["sender"] or ""), self.rcfg.allowed_senders
+            ):
+                continue
             sender = "bot" if is_bot else self.sender_for_row(row)
             merged.append(
                 _history_event(
@@ -981,6 +1073,13 @@ class WhatsAppRelay:
             chat_jid=chat_jid, text=text, message_id=msg_id, is_from_me=is_from_me
         ):
             return False
+        if not sender_is_allowed(str(row["sender"] or ""), self.rcfg.allowed_senders):
+            log.info(
+                "relay dropped message_id=%s chat=%s reason=sender_not_allowed",
+                msg_id,
+                chat_jid,
+            )
+            return False
         return should_forward_message(
             chat_jid=chat_jid,
             text=text,
@@ -1102,10 +1201,11 @@ class WhatsAppRelay:
             raise RuntimeError("relay configuration is incomplete")
 
         log.info(
-            "whatsapp relay starting (allowlist=%d always=%d triggers=%d poll=%.1fs, $0 AI)",
+            "whatsapp relay starting (allowlist=%d always=%d triggers=%d senders=%d poll=%.1fs, $0 AI)",
             len(self.rcfg.allowed_jids),
             len(self.rcfg.always_jids),
             len(self.rcfg.trigger_names),
+            len(self.rcfg.allowed_senders),
             self.rcfg.poll_interval_sec,
         )
         if not self.rcfg.messages_db.exists():
