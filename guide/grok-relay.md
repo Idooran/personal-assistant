@@ -25,6 +25,14 @@ WHATSAPP_RELAY_ALWAYS_JIDS=120000000000000001@g.us
 # Leave empty to forward every allowlisted message.
 WHATSAPP_RELAY_TRIGGER_NAMES=Grok,גרוק
 
+# Short-term context attached to each webhook POST.
+# 0 disables recent_messages (the field is sent as []).
+WHATSAPP_RELAY_CONTEXT_MESSAGES=10
+# auto (default): ALWAYS_JIDS get the last N group messages; name-triggered
+# chats get bot-only history. bot_only forces bot-only everywhere.
+# all includes the last N group messages even in name-triggered chats.
+WHATSAPP_RELAY_CONTEXT_MODE=auto
+
 GROK_WEBHOOK_URL=https://example.invalid/hooks/grok
 GROK_WEBHOOK_SECRET=replace-with-a-long-random-secret
 
@@ -85,9 +93,34 @@ Content-Type: application/json
   "text": "Grok what's the weather",
   "timestamp": "2026-12-24 10:00:00+00:00",
   "message_id": "ABCD1234",
-  "is_group": true
+  "is_group": true,
+  "recent_messages": [
+    {
+      "sender": "Alex",
+      "text": "Grok what time is it",
+      "timestamp": "2026-12-24 09:58:00+00:00",
+      "is_bot": false
+    },
+    {
+      "sender": "bot",
+      "text": "It is 18 degrees.",
+      "timestamp": "2026-12-24 09:58:04+00:00",
+      "is_bot": true
+    }
+  ]
 }
 ```
+
+`recent_messages` is chronological (oldest to newest) and does **not** include the current message. `WHATSAPP_RELAY_CONTEXT_MESSAGES` caps the list (default `10`; `0` sends `[]`).
+
+| Chat | Default context (`WHATSAPP_RELAY_CONTEXT_MODE=auto`) |
+|---|---|
+| JID in `ALWAYS_JIDS` | Last N messages in that chat, including user text and `/reply` bot replies |
+| Name-triggered chat | Bot-only: last N previously forwarded/triggered messages and `/reply` bot replies. Unrelated group chatter is not sent |
+
+Set `WHATSAPP_RELAY_CONTEXT_MODE=all` to include the last N group messages even in name-triggered chats. Set `bot_only` to use bot-only history in every chat.
+
+`/reply` texts are stored per `chat_jid` so they show up later with `"is_bot": true`. They are still not relayed as new inbound events.
 
 The process never logs `GROK_WEBHOOK_SECRET`.
 

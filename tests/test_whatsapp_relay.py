@@ -21,6 +21,7 @@ from bot.whatsapp_relay import (
     load_relay_config,
     message_matches_trigger,
     parse_reply_payload,
+    resolve_context_mode,
     should_forward_message,
     tokens_equal,
     validate_relay_config,
@@ -51,6 +52,8 @@ def _cfg(tmp: Path, **overrides) -> RelayConfig:
         sender_names={"15551234567": "Alex"},
         data_dir=tmp / "data",
         first_run_lookback_hours=24.0,
+        context_messages=10,
+        context_mode="auto",
     )
     base.update(overrides)
     cfg = RelayConfig(**base)
@@ -298,6 +301,7 @@ class WebhookPayloadTests(unittest.IsolatedAsyncioTestCase):
                 "timestamp": "2026-12-24 10:00:00+00:00",
                 "message_id": "m1",
                 "is_group": True,
+                "recent_messages": [],
             },
         )
         self.assertEqual(
@@ -389,6 +393,207 @@ class InboundPollTests(unittest.IsolatedAsyncioTestCase):
         await self.relay.poll_once()
         texts = [item["json"]["text"] for item in self.posted]
         self.assertEqual(texts, ["owner follow-up"])
+
+
+class RecentMessagesTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.db = self.tmp / "messages.db"
+        _init_bridge_db(self.db)
+        self.posted: list[dict] = []
+
+        async def fake_post(url, json=None, headers=None, timeout=None):
+            if str(url).endswith("/send"):
+                return _FakeResponse(200, {"success": True, "message_id": "bot-reply-1"})
+            self.posted.append({"url": url, "json": json, "headers": headers})
+            return _FakeResponse(200, {"ok": True})
+
+        self.http = MagicMock()
+        self.http.post = AsyncMock(side_effect=fake_post)
+
+    def _relay(self, **overrides) -> WhatsAppRelay:
+        rcfg = _cfg(self.tmp, **overrides)
+        state = RelayState(rcfg.state_path)
+        for jid in rcfg.allowed_jids:
+            state.watermarks[jid] = "2026-01-01 00:00:00+00:00"
+        return WhatsAppRelay(rcfg, http=self.http, state=state)
+
+    def test_auto_mode_picks_all_vs_bot_only(self) -> None:
+        self.assertEqual(
+            resolve_context_mode(
+                GROUP_ALWAYS, always_jids={GROUP_ALWAYS}, context_mode="auto"
+            ),
+            "all",
+        )
+        self.assertEqual(
+            resolve_context_mode(
+                GROUP_NAMED, always_jids={GROUP_ALWAYS}, context_mode="auto"
+            ),
+            "bot_only",
+        )
+        self.assertEqual(
+            resolve_context_mode(
+                GROUP_NAMED, always_jids={GROUP_ALWAYS}, context_mode="all"
+            ),
+            "all",
+        )
+
+    async def test_always_group_recent_messages_order_and_cap(self) -> None:
+        relay = self._relay(context_messages=3)
+        for i in range(1, 6):
+            _insert_message(
+                self.db,
+                msg_id=f"a{i}",
+                chat_jid=GROUP_ALWAYS,
+                content=f"family {i}",
+                timestamp=f"2026-12-24 10:00:0{i}+00:00",
+            )
+        await relay.poll_once()
+        last = self.posted[-1]["json"]
+        self.assertEqual(last["text"], "family 5")
+        recent = last["recent_messages"]
+        self.assertEqual([m["text"] for m in recent], ["family 2", "family 3", "family 4"])
+        self.assertEqual([m["timestamp"] for m in recent], sorted(m["timestamp"] for m in recent))
+        self.assertTrue(all(m["is_bot"] is False for m in recent))
+        self.assertNotIn("family 5", [m["text"] for m in recent])
+
+    async def test_triggered_group_bot_only_hides_chatter(self) -> None:
+        relay = self._relay()
+        _insert_message(
+            self.db,
+            msg_id="n1",
+            chat_jid=GROUP_NAMED,
+            content="private office chatter",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="n2",
+            chat_jid=GROUP_NAMED,
+            content="Grok first ask",
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual(len(self.posted), 1)
+        self.assertEqual(self.posted[0]["json"]["recent_messages"], [])
+
+        sent = await relay.send_whatsapp(GROUP_NAMED, "first answer")
+        self.assertEqual(sent, "bot-reply-1")
+        _insert_message(
+            self.db,
+            msg_id="bot-reply-1",
+            chat_jid=GROUP_NAMED,
+            content="first answer",
+            timestamp="2026-12-24 10:00:03+00:00",
+            is_from_me=1,
+        )
+        _insert_message(
+            self.db,
+            msg_id="n3",
+            chat_jid=GROUP_NAMED,
+            content="more private chatter",
+            timestamp="2026-12-24 10:00:04+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="n4",
+            chat_jid=GROUP_NAMED,
+            content="Grok second ask",
+            timestamp="2026-12-24 10:00:05+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual([p["json"]["text"] for p in self.posted], ["Grok first ask", "Grok second ask"])
+        recent = self.posted[-1]["json"]["recent_messages"]
+        texts = [m["text"] for m in recent]
+        self.assertEqual(texts, ["Grok first ask", "first answer"])
+        self.assertEqual([m["is_bot"] for m in recent], [False, True])
+        self.assertNotIn("private office chatter", texts)
+        self.assertNotIn("more private chatter", texts)
+
+    async def test_context_mode_all_includes_triggered_group_chatter(self) -> None:
+        relay = self._relay(context_mode="all")
+        _insert_message(
+            self.db,
+            msg_id="c1",
+            chat_jid=GROUP_NAMED,
+            content="office small talk",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="c2",
+            chat_jid=GROUP_NAMED,
+            content="Grok status?",
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual(len(self.posted), 1)
+        recent = self.posted[0]["json"]["recent_messages"]
+        self.assertEqual([m["text"] for m in recent], ["office small talk"])
+
+    async def test_context_messages_zero_disables_recent(self) -> None:
+        relay = self._relay(context_messages=0)
+        _insert_message(
+            self.db,
+            msg_id="z1",
+            chat_jid=GROUP_ALWAYS,
+            content="earlier",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        _insert_message(
+            self.db,
+            msg_id="z2",
+            chat_jid=GROUP_ALWAYS,
+            content="later",
+            timestamp="2026-12-24 10:00:02+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual(len(self.posted), 2)
+        self.assertEqual(self.posted[0]["json"]["recent_messages"], [])
+        self.assertEqual(self.posted[1]["json"]["recent_messages"], [])
+
+    async def test_reply_appears_as_bot_without_looping(self) -> None:
+        relay = self._relay()
+        _insert_message(
+            self.db,
+            msg_id="t1",
+            chat_jid=GROUP_NAMED,
+            content="Grok ping",
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        await relay.poll_once()
+        self.assertEqual(len(self.posted), 1)
+
+        status, body = await relay.handle_reply(
+            authorization_header=f"Bearer {REPLY_TOKEN}",
+            body={"chat_jid": GROUP_NAMED, "text": "pong from bot"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+        _insert_message(
+            self.db,
+            msg_id="bot-reply-1",
+            chat_jid=GROUP_NAMED,
+            content="pong from bot",
+            timestamp="2026-12-24 10:00:02+00:00",
+            is_from_me=1,
+        )
+        _insert_message(
+            self.db,
+            msg_id="t2",
+            chat_jid=GROUP_NAMED,
+            content="Grok follow up",
+            timestamp="2026-12-24 10:00:03+00:00",
+        )
+        await relay.poll_once()
+        forwarded = [p["json"]["text"] for p in self.posted]
+        self.assertEqual(forwarded, ["Grok ping", "Grok follow up"])
+        recent = self.posted[-1]["json"]["recent_messages"]
+        bot_rows = [m for m in recent if m["is_bot"]]
+        self.assertEqual(len(bot_rows), 1)
+        self.assertEqual(bot_rows[0]["text"], "pong from bot")
+        self.assertEqual(bot_rows[0]["sender"], "bot")
 
 
 class ReplyEndpointTests(unittest.IsolatedAsyncioTestCase):

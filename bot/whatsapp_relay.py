@@ -14,6 +14,10 @@ Inbound routing (both modes together):
 
 Outbound: a localhost HTTP server accepts authenticated ``POST /reply`` and
 sends through the same bridge ``/send`` API the rest of the bot uses.
+
+Each webhook payload includes ``recent_messages``: the last N prior messages
+for that chat. Always-forward groups get full group context; name-triggered
+groups default to bot-only history so unrelated chatter is not sent.
 """
 from __future__ import annotations
 
@@ -47,9 +51,13 @@ BOT_REPLY_TAG = "עוזר אישי:"
 DEFAULT_REPLY_HOST = "127.0.0.1"
 DEFAULT_REPLY_PORT = 8787
 DEFAULT_POLL_INTERVAL_SEC = 2.0
+DEFAULT_CONTEXT_MESSAGES = 10
+DEFAULT_CONTEXT_MODE = "auto"
 WEBHOOK_TIMEOUT_SEC = 10.0
 LOOP_GUARD_TTL_SEC = 180.0
 PROCESSED_ID_CAP = 4000
+HISTORY_CAP_PER_CHAT = 200
+CONTEXT_MODES = frozenset({"auto", "bot_only", "all"})
 
 # Hebrew block + Unicode word chars. Used so a trigger name is a whole token,
 # not a substring of a longer word ("Grok" must not match "Grokbot").
@@ -144,6 +152,27 @@ def message_matches_trigger(text: str, trigger_names: Iterable[str]) -> bool:
     return False
 
 
+def resolve_context_mode(
+    chat_jid: str,
+    *,
+    always_jids: Iterable[str],
+    context_mode: str,
+) -> str:
+    """Return ``all`` or ``bot_only`` for this chat.
+
+    ``auto`` (default): always-forward groups get the last N group messages;
+    name-triggered groups get bot-only history so unrelated chatter stays local.
+    """
+    mode = (context_mode or DEFAULT_CONTEXT_MODE).strip().lower()
+    if mode == "all":
+        return "all"
+    if mode == "bot_only":
+        return "bot_only"
+    if (chat_jid or "").strip() in set(always_jids):
+        return "all"
+    return "bot_only"
+
+
 def should_forward_message(
     *,
     chat_jid: str,
@@ -179,6 +208,8 @@ class RelayConfig:
     sender_names: dict[str, str] = field(default_factory=dict)
     data_dir: Path = Path("bot/data")
     first_run_lookback_hours: float = 0.0
+    context_messages: int = DEFAULT_CONTEXT_MESSAGES
+    context_mode: str = DEFAULT_CONTEXT_MODE
 
     @property
     def state_path(self) -> Path:
@@ -227,6 +258,27 @@ def load_relay_config(cfg: Config | None = None) -> RelayConfig:
         except ValueError:
             pass
 
+    context_raw = os.environ.get("WHATSAPP_RELAY_CONTEXT_MESSAGES", "").strip()
+    try:
+        context_messages = (
+            int(context_raw) if context_raw else DEFAULT_CONTEXT_MESSAGES
+        )
+    except ValueError:
+        context_messages = DEFAULT_CONTEXT_MESSAGES
+    if context_messages < 0:
+        context_messages = 0
+
+    context_mode = (
+        os.environ.get("WHATSAPP_RELAY_CONTEXT_MODE", "").strip().lower()
+        or DEFAULT_CONTEXT_MODE
+    )
+    if context_mode not in CONTEXT_MODES:
+        log.warning(
+            "WHATSAPP_RELAY_CONTEXT_MODE=%r is invalid; using %s",
+            context_mode, DEFAULT_CONTEXT_MODE,
+        )
+        context_mode = DEFAULT_CONTEXT_MODE
+
     messages_db = (
         cfg.whatsapp_messages_db
         if cfg is not None
@@ -263,6 +315,8 @@ def load_relay_config(cfg: Config | None = None) -> RelayConfig:
         sender_names=sender_names,
         data_dir=data_dir,
         first_run_lookback_hours=lookback,
+        context_messages=context_messages,
+        context_mode=context_mode,
     )
 
 
@@ -341,14 +395,34 @@ class LoopGuard:
         return False
 
 
+def _history_event(
+    *,
+    msg_id: str,
+    sender: str,
+    text: str,
+    timestamp: str,
+    is_bot: bool,
+    forwarded: bool,
+) -> dict[str, Any]:
+    return {
+        "id": msg_id,
+        "sender": sender,
+        "text": text,
+        "timestamp": timestamp,
+        "is_bot": bool(is_bot),
+        "forwarded": bool(forwarded),
+    }
+
+
 class RelayState:
-    """Per-JID watermarks + processed message ids, persisted under data_dir."""
+    """Per-JID watermarks, processed ids, and short conversation history."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.watermarks: dict[str, str] = {}
         self.processed: list[str] = []
         self._processed_set: set[str] = set()
+        self.history: dict[str, list[dict[str, Any]]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -369,16 +443,108 @@ class RelayState:
                 if mid and mid not in self._processed_set:
                     self.processed.append(mid)
                     self._processed_set.add(mid)
+        hist = raw.get("history") or {}
+        if isinstance(hist, dict):
+            for jid, events in hist.items():
+                if not jid or not isinstance(events, list):
+                    continue
+                cleaned: list[dict[str, Any]] = []
+                for ev in events[-HISTORY_CAP_PER_CHAT:]:
+                    if not isinstance(ev, dict):
+                        continue
+                    text = str(ev.get("text") or "").strip()
+                    if not text:
+                        continue
+                    cleaned.append(
+                        _history_event(
+                            msg_id=str(ev.get("id") or ""),
+                            sender=str(ev.get("sender") or ""),
+                            text=text,
+                            timestamp=str(ev.get("timestamp") or ""),
+                            is_bot=bool(ev.get("is_bot")),
+                            forwarded=bool(ev.get("forwarded")),
+                        )
+                    )
+                if cleaned:
+                    self.history[str(jid)] = cleaned
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "watermarks": self.watermarks,
             "processed": self.processed[-PROCESSED_ID_CAP:],
+            "history": {
+                jid: events[-HISTORY_CAP_PER_CHAT:]
+                for jid, events in self.history.items()
+            },
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
+
+    def chat_history(self, chat_jid: str) -> list[dict[str, Any]]:
+        return list(self.history.get(chat_jid, []))
+
+    def record_event(
+        self,
+        chat_jid: str,
+        *,
+        msg_id: str,
+        sender: str,
+        text: str,
+        timestamp: str,
+        is_bot: bool,
+        forwarded: bool,
+    ) -> None:
+        jid = (chat_jid or "").strip()
+        body = (text or "").strip()
+        if not jid or not body:
+            return
+        events = self.history.setdefault(jid, [])
+        mid = (msg_id or "").strip()
+        if mid:
+            for ev in events:
+                if ev.get("id") == mid:
+                    ev["sender"] = sender or ev.get("sender") or ""
+                    ev["text"] = body
+                    ev["timestamp"] = timestamp or ev.get("timestamp") or ""
+                    ev["is_bot"] = bool(is_bot or ev.get("is_bot"))
+                    ev["forwarded"] = bool(forwarded or ev.get("forwarded"))
+                    return
+        events.append(
+            _history_event(
+                msg_id=mid,
+                sender=sender,
+                text=body,
+                timestamp=timestamp,
+                is_bot=is_bot,
+                forwarded=forwarded,
+            )
+        )
+        if len(events) > HISTORY_CAP_PER_CHAT:
+            self.history[jid] = events[-HISTORY_CAP_PER_CHAT:]
+
+    def mark_forwarded(self, chat_jid: str, msg_id: str) -> None:
+        mid = (msg_id or "").strip()
+        if not mid:
+            return
+        for ev in self.history.get(chat_jid, []):
+            if ev.get("id") == mid:
+                ev["forwarded"] = True
+                return
+
+    def is_bot_message(self, chat_jid: str, msg_id: str, text: str) -> bool:
+        mid = (msg_id or "").strip()
+        body = (text or "").strip()
+        for ev in self.history.get(chat_jid, []):
+            if not ev.get("is_bot"):
+                continue
+            ev_id = str(ev.get("id") or "")
+            if mid and ev_id and ev_id == mid:
+                return True
+            if body and ev.get("text") == body and (not mid or not ev_id):
+                return True
+        return False
 
     def is_processed(self, msg_id: str) -> bool:
         return msg_id in self._processed_set
@@ -436,6 +602,33 @@ def resolve_sender_label(
     return ""
 
 
+def public_recent_message(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "sender": str(event.get("sender") or ""),
+        "text": str(event.get("text") or ""),
+        "timestamp": str(event.get("timestamp") or ""),
+        "is_bot": bool(event.get("is_bot")),
+    }
+
+
+def cap_recent_messages(
+    events: list[dict[str, Any]],
+    *,
+    limit: int,
+    exclude_id: str = "",
+) -> list[dict[str, Any]]:
+    """Oldest-to-newest slice of at most `limit` events, excluding `exclude_id`."""
+    if limit <= 0:
+        return []
+    skip = (exclude_id or "").strip()
+    filtered = [
+        public_recent_message(ev)
+        for ev in events
+        if (ev.get("text") or "").strip() and (not skip or str(ev.get("id") or "") != skip)
+    ]
+    return filtered[-limit:]
+
+
 def build_webhook_payload(
     *,
     chat_jid: str,
@@ -443,15 +636,18 @@ def build_webhook_payload(
     text: str,
     timestamp: str,
     message_id: str,
+    recent_messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "chat_jid": chat_jid,
         "sender": sender,
         "text": text,
         "timestamp": timestamp,
         "message_id": message_id,
         "is_group": is_group_jid(chat_jid),
+        "recent_messages": list(recent_messages or []),
     }
+    return payload
 
 
 def parse_reply_payload(data: Any) -> tuple[str, str] | None:
@@ -542,6 +738,118 @@ class WhatsAppRelay:
                 ).fetchall()
             )
 
+    def fetch_prior_bridge_messages(
+        self, chat_jid: str, before_ts: str, exclude_id: str, limit: int
+    ) -> list[sqlite3.Row]:
+        """Last `limit` text rows in this chat strictly before the current message."""
+        if limit <= 0 or not self.rcfg.messages_db.exists():
+            return []
+        fetch_n = max(limit * 3, limit)
+        with self._bridge_conn() as conn:
+            rows = list(
+                conn.execute(
+                    """SELECT id, chat_jid, sender, content, timestamp, is_from_me,
+                              media_type
+                       FROM messages
+                       WHERE chat_jid = ?
+                         AND content IS NOT NULL
+                         AND content != ''
+                         AND (
+                           timestamp < ?
+                           OR (timestamp = ? AND id != ?)
+                         )
+                       ORDER BY timestamp DESC, id DESC
+                       LIMIT ?""",
+                    (chat_jid, before_ts, before_ts, exclude_id, fetch_n),
+                ).fetchall()
+            )
+        rows.reverse()
+        return rows
+
+    def _row_is_bot(self, row: sqlite3.Row) -> bool:
+        chat_jid = (row["chat_jid"] or "").strip()
+        text = (row["content"] or "").strip()
+        msg_id = str(row["id"] or "")
+        is_from_me = bool(row["is_from_me"])
+        if text.startswith(BOT_REPLY_TAG):
+            return True
+        if self.state.is_bot_message(chat_jid, msg_id, text):
+            return True
+        return self.loop_guard.is_echo(
+            chat_jid=chat_jid, text=text, message_id=msg_id, is_from_me=is_from_me
+        )
+
+    def recent_messages_for(
+        self,
+        *,
+        chat_jid: str,
+        current_id: str,
+        current_ts: str,
+    ) -> list[dict[str, Any]]:
+        limit = int(self.rcfg.context_messages or 0)
+        if limit <= 0:
+            return []
+        mode = resolve_context_mode(
+            chat_jid,
+            always_jids=self.rcfg.always_jids,
+            context_mode=self.rcfg.context_mode,
+        )
+        if mode == "bot_only":
+            events = [
+                ev
+                for ev in self.state.chat_history(chat_jid)
+                if ev.get("forwarded") or ev.get("is_bot")
+            ]
+            return cap_recent_messages(events, limit=limit, exclude_id=current_id)
+
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_bot_texts: set[str] = set()
+        try:
+            rows = self.fetch_prior_bridge_messages(
+                chat_jid, current_ts, current_id, limit
+            )
+        except sqlite3.Error as e:
+            log.warning("relay context db read failed: %s", e)
+            rows = []
+        for row in rows:
+            msg_id = str(row["id"] or "")
+            text = (row["content"] or "").strip()
+            if not text or msg_id == current_id:
+                continue
+            is_bot = self._row_is_bot(row)
+            sender = "bot" if is_bot else self.sender_for_row(row)
+            merged.append(
+                _history_event(
+                    msg_id=msg_id,
+                    sender=sender,
+                    text=text,
+                    timestamp=str(row["timestamp"] or ""),
+                    is_bot=is_bot,
+                    forwarded=False,
+                )
+            )
+            if msg_id:
+                seen_ids.add(msg_id)
+            if is_bot:
+                seen_bot_texts.add(text)
+        for ev in self.state.chat_history(chat_jid):
+            if not ev.get("is_bot"):
+                continue
+            ev_id = str(ev.get("id") or "")
+            if ev_id and ev_id == current_id:
+                continue
+            if ev_id and ev_id in seen_ids:
+                continue
+            if ev.get("text") in seen_bot_texts:
+                continue
+            merged.append(ev)
+            if ev_id:
+                seen_ids.add(ev_id)
+            seen_bot_texts.add(str(ev.get("text") or ""))
+        merged.sort(key=lambda ev: (str(ev.get("timestamp") or ""), str(ev.get("id") or "")))
+        return cap_recent_messages(merged, limit=limit, exclude_id=current_id)
+
     def sender_for_row(self, row: sqlite3.Row) -> str:
         sender = (row["sender"] or "").strip()
         is_from_me = bool(row["is_from_me"])
@@ -618,6 +926,19 @@ class WhatsAppRelay:
         if isinstance(data, dict):
             message_id = str(data.get("message_id") or "")
         self.loop_guard.register(chat_jid, text, message_id or None)
+        self.state.record_event(
+            chat_jid,
+            msg_id=message_id if message_id and message_id != "ok" else "",
+            sender="bot",
+            text=text,
+            timestamp=_now_bridge_ts(),
+            is_bot=True,
+            forwarded=False,
+        )
+        try:
+            self.state.save()
+        except OSError as e:
+            log.warning("relay state save failed after /reply: %s", e)
         return message_id or "ok"
 
     def authorize_reply(self, authorization_header: str | None) -> bool:
@@ -654,6 +975,8 @@ class WhatsAppRelay:
         is_from_me = bool(row["is_from_me"])
         if not text:
             return False
+        if self.state.is_bot_message(chat_jid, msg_id, ""):
+            return False
         if self.loop_guard.is_echo(
             chat_jid=chat_jid, text=text, message_id=msg_id, is_from_me=is_from_me
         ):
@@ -682,6 +1005,20 @@ class WhatsAppRelay:
             for row in rows:
                 msg_id = str(row["id"] or "")
                 ts = str(row["timestamp"] or "")
+                text = (row["content"] or "").strip()
+                is_bot = bool(text) and self._row_is_bot(row)
+                sender = "bot" if is_bot else self.sender_for_row(row)
+                if text:
+                    self.state.record_event(
+                        chat_jid,
+                        msg_id=msg_id,
+                        sender=sender,
+                        text=text,
+                        timestamp=ts,
+                        is_bot=is_bot,
+                        forwarded=False,
+                    )
+                    dirty = True
                 if self.state.is_processed(msg_id):
                     self.state.bump(chat_jid, ts)
                     dirty = True
@@ -694,15 +1031,21 @@ class WhatsAppRelay:
                 payload = build_webhook_payload(
                     chat_jid=chat_jid,
                     sender=self.sender_for_row(row),
-                    text=(row["content"] or "").strip(),
+                    text=text,
                     timestamp=ts,
                     message_id=msg_id,
+                    recent_messages=self.recent_messages_for(
+                        chat_jid=chat_jid,
+                        current_id=msg_id,
+                        current_ts=ts,
+                    ),
                 )
                 ok = await self.post_webhook(payload)
                 if not ok:
                     # Leave watermark behind this row so the next poll retries.
                     break
                 self.state.mark_processed(msg_id)
+                self.state.mark_forwarded(chat_jid, msg_id)
                 self.state.bump(chat_jid, ts)
                 dirty = True
         if dirty:
