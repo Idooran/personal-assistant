@@ -1,6 +1,6 @@
 # Grok Bot WhatsApp relay ($0 AI cost)
 
-This mode turns the assistant process into a WhatsApp pipe. It does not call Gemini, Claude, or Cursor. Matching messages are POSTed to your Grok Bot webhook. Grok Bot answers by calling a local authenticated `/reply` endpoint, which sends through the existing WhatsApp bridge.
+This mode turns the assistant process into a WhatsApp pipe. It does not call Gemini, Claude, or Cursor. Matching messages are POSTed to your Grok Bot webhook. Grok Bot answers by calling a local authenticated `/reply` endpoint, which sends through the existing WhatsApp bridge. Voice notes in always-forward groups are downloaded on the VM and exposed at authenticated `GET /media/<media_id>` so Grok Bot can fetch and transcribe them; the VM still spends `$0` on AI.
 
 The WhatsApp listener still needs the local `whatsapp-mcp` bridge (`guide/whatsapp.md`). systemd still starts `python -m bot.whatsapp_only`; relay mode is selected with `BOT_AGENT_CLI=relay`.
 
@@ -24,6 +24,14 @@ WHATSAPP_RELAY_ALWAYS_JIDS=120000000000000001@g.us
 # Leading name, @mention, or the name as a whole word all count.
 # Leave empty to forward every allowlisted message.
 WHATSAPP_RELAY_TRIGGER_NAMES=Grok,גרוק
+
+# Optional sender allowlist. Leave unset or empty to keep today's behavior:
+# every sender in an allowlisted chat is eligible. When set, only these
+# phones / JIDs / LIDs are forwarded. Israeli 05... numbers normalize to 972...
+# so 0500000001, +972500000001, 972500000001, and 972500000001@s.whatsapp.net
+# all match. If a group stores a sender as a LID, add that LID too
+# (bare digits or 12345678901234@lid).
+WHATSAPP_RELAY_ALLOWED_SENDERS=0500000001,972500000002
 
 # Short-term context attached to each webhook POST.
 # 0 disables recent_messages (the field is sent as []).
@@ -62,9 +70,11 @@ Both modes run together.
 
 | Chat | Config | What gets forwarded |
 |---|---|---|
-| Dedicated assistant group | JID in `ALLOWED_JIDS` **and** `ALWAYS_JIDS` | Every inbound text message |
-| Shared group / DM | JID in `ALLOWED_JIDS` only | Only messages that invoke a `WHATSAPP_RELAY_TRIGGER_NAMES` name |
+| Dedicated assistant group | JID in `ALLOWED_JIDS` **and** `ALWAYS_JIDS` | Every inbound text message, plus voice notes |
+| Shared group / DM | JID in `ALLOWED_JIDS` only | Only messages that invoke a `WHATSAPP_RELAY_TRIGGER_NAMES` name. Voice notes are never forwarded |
 | Any other chat | not in `ALLOWED_JIDS` | Nothing |
+
+If `WHATSAPP_RELAY_ALLOWED_SENDERS` is set, the rows above still apply, and a message is forwarded only when its sender matches that list. Other people in the same allowlisted group are ignored. Leave the variable unset or empty to allow every sender in those chats.
 
 Name matching is case-insensitive and works in Hebrew and English. Examples that match trigger `Grok` / `גרוק`:
 
@@ -76,6 +86,62 @@ Name matching is case-insensitive and works in Hebrew and English. Examples that
 A longer word that merely contains the name (`Grokbot`) does not match.
 
 The relay never forwards its own outbound replies, including messages sent through `/reply`. Messages you type on the same WhatsApp account are still eligible, because the bridge marks those `is_from_me=1` as well.
+
+## Voice notes
+
+Voice notes are forwarded only in `WHATSAPP_RELAY_ALWAYS_JIDS` chats. They still have to pass `WHATSAPP_RELAY_ALLOWED_JIDS` and, when set, `WHATSAPP_RELAY_ALLOWED_SENDERS`. Name-triggered shared groups never get voice-note webhooks, even if the caption contains a trigger name.
+
+The `whatsapp-mcp` bridge stores both ordinary audio and WhatsApp PTT voice notes as `media_type=audio` (some rows may say `ptt`). Uncaptioned notes have empty `content`. The relay asks the local bridge `POST /download` with `{message_id, chat_jid}`, copies the decrypted file into a bounded in-memory registry (last 200 items or 1 hour, max 10 MB), and POSTs a webhook with:
+
+```json
+{
+  "chat_jid": "120000000000000001@g.us",
+  "sender": "Alex",
+  "text": "",
+  "timestamp": "2026-12-24 10:00:00+00:00",
+  "message_id": "ABCD1234",
+  "is_group": true,
+  "recent_messages": [],
+  "media_type": "audio",
+  "media_url": "https://relay.example.invalid/media/opaqueMediaId",
+  "media_mime": "audio/ogg"
+}
+```
+
+`media_url` is derived from `WHATSAPP_BRIDGE_REPLY_URL` by replacing a trailing `/reply` with `/media/<media_id>`. If that env var is unset, the relay falls back to `http://<WHATSAPP_BRIDGE_REPLY_HOST>:<WHATSAPP_BRIDGE_REPLY_PORT>/media/<media_id>`.
+
+Grok Bot downloads the audio with:
+
+```http
+GET /media/<media_id>
+Authorization: Bearer <WHATSAPP_BRIDGE_REPLY_TOKEN>
+```
+
+The same reverse proxy or tunnel that forwards `/reply` to `127.0.0.1:8787` also exposes `/media/...`. Do not publish port 8787 itself.
+
+## Sender allowlist
+
+`WHATSAPP_RELAY_ALLOWED_SENDERS` is a comma-separated list of phone numbers, JIDs, or WhatsApp LIDs. Placeholders only:
+
+```bash
+WHATSAPP_RELAY_ALLOWED_SENDERS=0500000001,972500000002,+972-50-000-0003,972500000004@s.whatsapp.net,12345678901234@lid
+```
+
+Normalization:
+
+- Whitespace is trimmed. A JID domain is lowercased.
+- Phone / `@s.whatsapp.net` values drop `+`, spaces, dashes, parentheses, the domain, and a `:device` suffix (`972500000001:12@s.whatsapp.net` matches `972500000001`).
+- A 10-digit Israeli mobile starting with `05` becomes `972` plus the rest without the leading `0`. So `0500000001`, `+972500000001`, `972500000001`, and `972500000001@s.whatsapp.net` are the same sender.
+- An `@lid` entry matches that LID exactly after stripping a `:device` suffix. The live `whatsapp-mcp` bridge often stores `messages.sender` as the JID user part only (`972500000001` or the bare LID digits, no domain). A configured `12345678901234@lid` therefore also matches a row whose `sender` is `12345678901234`. History-sync rows may store the full `...@lid` or `...@s.whatsapp.net` value, including a device suffix; those match too.
+
+Caveats from how the bridge stores `sender` and `is_from_me`:
+
+- Live inbound rows use `msg.Info.Sender.User`, so the domain is usually missing. History sync can store a full participant JID (`...@s.whatsapp.net` or `...@lid`).
+- Messages you type on the linked WhatsApp account are `is_from_me=1`. The relay still treats those as eligible (same as before); the loop guard, not `is_from_me`, blocks the bot's own `/reply` echoes. When the sender allowlist is set, those owner-typed rows pass only if the stored `sender` matches. Live rows usually store the linked account's number; history rows for `is_from_me` store that account's user part. Put your own number in `WHATSAPP_RELAY_ALLOWED_SENDERS` if you want messages typed on that phone to be forwarded.
+- If `sender` is empty, a non-empty allowlist drops the row. The relay does not treat `is_from_me=1` as a bypass.
+- When the allowlist is set, `recent_messages` also omits other people's texts so blocked senders are not forwarded as context.
+
+Dropped rows are logged at info with `message_id` and `chat_jid` only.
 
 ## Webhook payload
 
@@ -130,6 +196,7 @@ The relay listens on `WHATSAPP_BRIDGE_REPLY_HOST`:`WHATSAPP_BRIDGE_REPLY_PORT` (
 
 - `GET /health` — `{"ok": true, "mode": "relay"}`. No auth, no secrets.
 - `POST /reply` — send a WhatsApp message.
+- `GET /media/<media_id>` — download a previously forwarded always-group voice note.
 
 `POST /reply` requires:
 
@@ -153,9 +220,17 @@ Content-Type: application/json
 
 If the reply token is missing or empty, `/reply` fails closed (401). Auth uses a constant-time comparison.
 
+`GET /media/<media_id>` uses the same Bearer token and constant-time check. Missing, wrong, or unset tokens return 401. Unknown, expired, unregistered, or oversized ids return 404. The handler never accepts a filesystem path and never looks up an arbitrary `messages.db` row from the URL.
+
+| Status | Meaning |
+|---|---|
+| 200 | Audio bytes with `Content-Type` such as `audio/ogg` |
+| 401 | Missing/wrong Bearer token, or `WHATSAPP_BRIDGE_REPLY_TOKEN` unset |
+| 404 | Unknown, expired, or disallowed `media_id` |
+
 ## HTTPS in front of localhost
 
-The reply server binds to localhost on purpose. Grok Bot needs a public HTTPS URL (`WHATSAPP_BRIDGE_REPLY_URL`). Terminate TLS with a reverse proxy or a tunnel. Do not publish port 8787 on the firewall.
+The reply server binds to localhost on purpose. Grok Bot needs a public HTTPS URL (`WHATSAPP_BRIDGE_REPLY_URL`). Terminate TLS with a reverse proxy or a tunnel. Do not publish port 8787 on the firewall. The proxy forwards the whole localhost server, so `/media/...` is available on the same public hostname as `/reply`.
 
 ### Caddy
 
@@ -175,7 +250,7 @@ cloudflared tunnel --url http://127.0.0.1:8787
 
 Use the HTTPS hostname Cloudflare prints, with `/reply` appended, as `WHATSAPP_BRIDGE_REPLY_URL`. Prefer a named tunnel for a stable hostname.
 
-Grok Bot should send the same `Authorization: Bearer <WHATSAPP_BRIDGE_REPLY_TOKEN>` header on every `/reply` call.
+Grok Bot should send the same `Authorization: Bearer <WHATSAPP_BRIDGE_REPLY_TOKEN>` header on every `/reply` call and every `GET /media/<media_id>` download.
 
 ## Start, test, restart
 
