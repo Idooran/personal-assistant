@@ -19,6 +19,7 @@ from bot.whatsapp_relay import (
     build_webhook_payload,
     jid_allowed,
     load_relay_config,
+    media_public_url,
     message_matches_trigger,
     normalize_sender_identity,
     parse_allowed_senders,
@@ -85,7 +86,8 @@ def _init_bridge_db(path: Path) -> None:
             content TEXT,
             timestamp TEXT,
             is_from_me INTEGER,
-            media_type TEXT
+            media_type TEXT,
+            filename TEXT
         );
         """
     )
@@ -114,15 +116,20 @@ def _insert_message(
     timestamp: str = "2026-12-24 10:00:00+00:00",
     sender: str = "15551234567@s.whatsapp.net",
     is_from_me: int = 0,
+    media_type: str = "",
+    filename: str = "",
 ) -> None:
     conn = sqlite3.connect(path)
     conn.execute(
-        """INSERT INTO messages(id, chat_jid, sender, content, timestamp, is_from_me, media_type)
-           VALUES (?, ?, ?, ?, ?, ?, '')""",
-        (msg_id, chat_jid, sender, content, timestamp, is_from_me),
+        """INSERT INTO messages(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (msg_id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename),
     )
     conn.commit()
     conn.close()
+
+
+VOICE_BYTES = b"OggS-fake-voice-note-bytes"
 
 
 class _FakeResponse:
@@ -282,6 +289,26 @@ class SenderAllowlistTests(unittest.TestCase):
         with patch.dict(os.environ, env_empty, clear=False):
             rcfg_empty = load_relay_config()
         self.assertEqual(rcfg_empty.allowed_senders, frozenset())
+
+    def test_media_public_url_from_reply_url_or_bind(self) -> None:
+        self.assertEqual(
+            media_public_url(
+                "abc12345",
+                reply_url="https://relay.example.invalid/reply",
+                host="127.0.0.1",
+                port=8787,
+            ),
+            "https://relay.example.invalid/media/abc12345",
+        )
+        self.assertEqual(
+            media_public_url(
+                "abc12345",
+                reply_url="",
+                host="127.0.0.1",
+                port=8787,
+            ),
+            "http://127.0.0.1:8787/media/abc12345",
+        )
 
 
 class LoopGuardTests(unittest.TestCase):
@@ -850,6 +877,150 @@ class RecentMessagesTests(unittest.IsolatedAsyncioTestCase):
         recent = self.posted[-1]["json"]["recent_messages"]
         self.assertEqual([m["text"] for m in recent], ["allowed earlier"])
         self.assertNotIn("blocked earlier", [m["text"] for m in recent])
+
+
+class VoiceNoteRelayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.db = self.tmp / "messages.db"
+        _init_bridge_db(self.db)
+        self.posted: list[dict] = []
+        self.downloads: list[dict] = []
+        self.audio_path = self.tmp / "voice.ogg"
+        self.audio_path.write_bytes(VOICE_BYTES)
+
+        async def fake_post(url, json=None, headers=None, timeout=None):
+            target = str(url)
+            if target.endswith("/download"):
+                self.downloads.append({"url": url, "json": json})
+                return _FakeResponse(
+                    200,
+                    {
+                        "success": True,
+                        "path": str(self.audio_path),
+                        "filename": "voice.ogg",
+                    },
+                )
+            self.posted.append({"url": url, "json": json, "headers": headers})
+            return _FakeResponse(200, {"ok": True})
+
+        self.http = MagicMock()
+        self.http.post = AsyncMock(side_effect=fake_post)
+        self.rcfg = _cfg(
+            self.tmp,
+            reply_url="https://relay.example.invalid/reply",
+        )
+        self.state = RelayState(self.rcfg.state_path)
+        for jid in self.rcfg.allowed_jids:
+            self.state.watermarks[jid] = "2026-01-01 00:00:00+00:00"
+        self.relay = WhatsAppRelay(self.rcfg, http=self.http, state=self.state)
+        self.server = TestServer(self.relay.build_app())
+        self.client = TestClient(self.server)
+        await self.client.start_server()
+
+    async def asyncTearDown(self) -> None:
+        await self.client.close()
+
+    def _insert_voice(
+        self,
+        *,
+        msg_id: str,
+        chat_jid: str,
+        sender: str = SENDER_A_E164,
+        media_type: str = "audio",
+        timestamp: str = "2026-12-24 10:00:00+00:00",
+        content: str = "",
+    ) -> None:
+        _insert_message(
+            self.db,
+            msg_id=msg_id,
+            chat_jid=chat_jid,
+            content=content,
+            sender=sender,
+            timestamp=timestamp,
+            media_type=media_type,
+            filename="voice.ogg",
+        )
+
+    async def test_voice_note_forwarded_in_always_group(self) -> None:
+        self._insert_voice(msg_id="v-always", chat_jid=GROUP_ALWAYS)
+        await self.relay.poll_once()
+        self.assertEqual(len(self.posted), 1)
+        payload = self.posted[0]["json"]
+        self.assertEqual(payload["chat_jid"], GROUP_ALWAYS)
+        self.assertEqual(payload["message_id"], "v-always")
+        self.assertEqual(payload["media_type"], "audio")
+        self.assertEqual(payload["media_mime"], "audio/ogg")
+        self.assertTrue(payload["media_url"].startswith("https://relay.example.invalid/media/"))
+        self.assertEqual(self.downloads[0]["json"]["message_id"], "v-always")
+        self.assertEqual(self.downloads[0]["json"]["chat_jid"], GROUP_ALWAYS)
+
+        media_id = payload["media_url"].rsplit("/", 1)[-1]
+        unauth = await self.client.get(f"/media/{media_id}")
+        self.assertEqual(unauth.status, 401)
+        bad = await self.client.get(
+            f"/media/{media_id}",
+            headers={"Authorization": "Bearer wrong-token"},
+        )
+        self.assertEqual(bad.status, 401)
+        missing = await self.client.get(
+            "/media/not-a-registered-id",
+            headers={"Authorization": f"Bearer {REPLY_TOKEN}"},
+        )
+        self.assertEqual(missing.status, 404)
+        traversal = await self.client.get(
+            "/media/../../etc/passwd",
+            headers={"Authorization": f"Bearer {REPLY_TOKEN}"},
+        )
+        self.assertIn(traversal.status, {404, 400})
+        ok = await self.client.get(
+            f"/media/{media_id}",
+            headers={"Authorization": f"Bearer {REPLY_TOKEN}"},
+        )
+        self.assertEqual(ok.status, 200)
+        self.assertEqual(ok.content_type, "audio/ogg")
+        self.assertEqual(await ok.read(), VOICE_BYTES)
+
+    async def test_voice_note_ignored_in_named_group(self) -> None:
+        self._insert_voice(msg_id="v-named", chat_jid=GROUP_NAMED, content="Grok listen")
+        await self.relay.poll_once()
+        self.assertEqual(self.posted, [])
+        self.assertEqual(self.downloads, [])
+
+    async def test_ptt_media_type_also_counts_as_voice(self) -> None:
+        self._insert_voice(msg_id="v-ptt", chat_jid=GROUP_ALWAYS, media_type="ptt")
+        await self.relay.poll_once()
+        self.assertEqual(len(self.posted), 1)
+        self.assertEqual(self.posted[0]["json"]["media_type"], "audio")
+
+    async def test_voice_note_blocked_for_non_allowed_sender(self) -> None:
+        self.relay.rcfg = _cfg(
+            self.tmp,
+            reply_url="https://relay.example.invalid/reply",
+            allowed_senders=parse_allowed_senders(SENDER_A_E164),
+        )
+        self._insert_voice(
+            msg_id="v-blocked",
+            chat_jid=GROUP_ALWAYS,
+            sender=SENDER_OTHER,
+        )
+        self._insert_voice(
+            msg_id="v-allowed",
+            chat_jid=GROUP_ALWAYS,
+            sender=SENDER_A_LOCAL,
+            timestamp="2026-12-24 10:00:01+00:00",
+        )
+        await self.relay.poll_once()
+        self.assertEqual([p["json"]["message_id"] for p in self.posted], ["v-allowed"])
+        self.assertEqual([d["json"]["message_id"] for d in self.downloads], ["v-allowed"])
+
+    async def test_media_401_when_token_unset(self) -> None:
+        self.relay.rcfg = _cfg(self.tmp, reply_token="")
+        resp = await self.client.get(
+            "/media/anything1",
+            headers={"Authorization": "Bearer anything"},
+        )
+        self.assertEqual(resp.status, 401)
 
 
 class ReplyEndpointTests(unittest.IsolatedAsyncioTestCase):

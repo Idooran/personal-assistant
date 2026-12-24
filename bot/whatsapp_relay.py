@@ -15,8 +15,15 @@ Inbound routing (both modes together):
     or empty, every sender in an allowlisted chat is eligible. When set, only
     matching phones / JIDs / LIDs are forwarded.
 
+Voice notes (``media_type`` ``audio`` or ``ptt``) are forwarded only from
+``WHATSAPP_RELAY_ALWAYS_JIDS`` chats. The VM does not transcribe them. The
+relay downloads the file through the bridge ``/download`` API and exposes it
+at authenticated ``GET /media/<media_id>`` so Grok Bot can fetch and
+transcribe on its side.
+
 Outbound: a localhost HTTP server accepts authenticated ``POST /reply`` and
-sends through the same bridge ``/send`` API the rest of the bot uses.
+``GET /media/<media_id>``, and sends through the same bridge ``/send`` API
+the rest of the bot uses.
 
 Each webhook payload includes ``recent_messages``: the last N prior messages
 for that chat. Always-forward groups get full group context; name-triggered
@@ -31,13 +38,16 @@ import json
 import logging
 import os
 import re
+import secrets
+import shutil
 import sqlite3
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from aiohttp import web
@@ -57,10 +67,26 @@ DEFAULT_POLL_INTERVAL_SEC = 2.0
 DEFAULT_CONTEXT_MESSAGES = 10
 DEFAULT_CONTEXT_MODE = "auto"
 WEBHOOK_TIMEOUT_SEC = 10.0
+DOWNLOAD_TIMEOUT_SEC = 60.0
 LOOP_GUARD_TTL_SEC = 180.0
 PROCESSED_ID_CAP = 4000
 HISTORY_CAP_PER_CHAT = 200
 CONTEXT_MODES = frozenset({"auto", "bot_only", "all"})
+VOICE_MEDIA_TYPES = frozenset({"audio", "ptt"})
+MEDIA_REGISTRY_CAP = 200
+MEDIA_REGISTRY_TTL_SEC = 3600.0
+MEDIA_MAX_BYTES = 10 * 1024 * 1024
+_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_AUDIO_MIME_BY_SUFFIX = {
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".wav": "audio/wav",
+    ".webm": "audio/webm",
+}
 
 # Hebrew block + Unicode word chars. Used so a trigger name is a whole token,
 # not a substring of a longer word ("Grok" must not match "Grokbot").
@@ -276,6 +302,41 @@ def should_forward_message(
     return message_matches_trigger(text, names)
 
 
+def is_voice_media(media_type: str) -> bool:
+    return (media_type or "").strip().lower() in VOICE_MEDIA_TYPES
+
+
+def audio_mime_for_path(path: Path) -> str:
+    return _AUDIO_MIME_BY_SUFFIX.get(path.suffix.lower(), "audio/ogg")
+
+
+def media_public_url(
+    media_id: str,
+    *,
+    reply_url: str,
+    host: str,
+    port: int,
+) -> str:
+    """Public URL Grok Bot should GET for a registered voice note."""
+    mid = (media_id or "").strip()
+    base = (reply_url or "").strip()
+    if base:
+        parsed = urlparse(base)
+        path = parsed.path or ""
+        trimmed = path.rstrip("/")
+        if trimmed.endswith("/reply"):
+            new_path = trimmed[: -len("/reply")] + f"/media/{mid}"
+        else:
+            new_path = f"{trimmed}/media/{mid}" if trimmed else f"/media/{mid}"
+        return urlunparse(parsed._replace(path=new_path, params="", query="", fragment=""))
+    bind_host = (host or DEFAULT_REPLY_HOST).strip() or DEFAULT_REPLY_HOST
+    return f"http://{bind_host}:{int(port)}/media/{mid}"
+
+
+def valid_media_id(media_id: str) -> bool:
+    return bool(_MEDIA_ID_RE.fullmatch((media_id or "").strip()))
+
+
 @dataclass
 class RelayConfig:
     allowed_jids: frozenset[str]
@@ -295,6 +356,7 @@ class RelayConfig:
     context_messages: int = DEFAULT_CONTEXT_MESSAGES
     context_mode: str = DEFAULT_CONTEXT_MODE
     allowed_senders: frozenset[str] = field(default_factory=frozenset)
+    reply_url: str = ""
 
     @property
     def state_path(self) -> Path:
@@ -405,6 +467,7 @@ def load_relay_config(cfg: Config | None = None) -> RelayConfig:
         allowed_senders=parse_allowed_senders(
             os.environ.get("WHATSAPP_RELAY_ALLOWED_SENDERS", "")
         ),
+        reply_url=os.environ.get("WHATSAPP_BRIDGE_REPLY_URL", "").strip(),
     )
 
 
@@ -725,6 +788,9 @@ def build_webhook_payload(
     timestamp: str,
     message_id: str,
     recent_messages: list[dict[str, Any]] | None = None,
+    media_type: str = "",
+    media_url: str = "",
+    media_mime: str = "",
 ) -> dict[str, Any]:
     payload = {
         "chat_jid": chat_jid,
@@ -735,7 +801,120 @@ def build_webhook_payload(
         "is_group": is_group_jid(chat_jid),
         "recent_messages": list(recent_messages or []),
     }
+    if media_type:
+        payload["media_type"] = media_type
+        payload["media_url"] = media_url
+        payload["media_mime"] = media_mime
     return payload
+
+
+@dataclass
+class RegisteredMedia:
+    path: Path
+    mime: str
+    registered_at: float
+
+
+class MediaRegistry:
+    """In-memory map of opaque media ids to downloaded voice-note files."""
+
+    def __init__(
+        self,
+        media_dir: Path,
+        *,
+        cap: int = MEDIA_REGISTRY_CAP,
+        ttl_sec: float = MEDIA_REGISTRY_TTL_SEC,
+        max_bytes: int = MEDIA_MAX_BYTES,
+    ) -> None:
+        self.media_dir = media_dir
+        self.cap = cap
+        self.ttl_sec = ttl_sec
+        self.max_bytes = max_bytes
+        self._items: OrderedDict[str, RegisteredMedia] = OrderedDict()
+
+    def _purge(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        cutoff = now - self.ttl_sec
+        expired = [mid for mid, item in self._items.items() if item.registered_at < cutoff]
+        for mid in expired:
+            self._drop(mid)
+        while len(self._items) > self.cap:
+            oldest = next(iter(self._items))
+            self._drop(oldest)
+
+    def _drop(self, media_id: str) -> None:
+        item = self._items.pop(media_id, None)
+        if item is None:
+            return
+        try:
+            if item.path.is_file() and self._is_managed_path(item.path):
+                item.path.unlink()
+        except OSError:
+            pass
+
+    def _is_managed_path(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+            root = self.media_dir.resolve()
+            return resolved == root or root in resolved.parents
+        except OSError:
+            return False
+
+    def register_file(self, source: Path, mime: str) -> str | None:
+        """Copy `source` into the registry. Returns media_id, or None on failure."""
+        self._purge()
+        try:
+            src = source.resolve()
+        except OSError:
+            return None
+        if not src.is_file():
+            return None
+        try:
+            size = src.stat().st_size
+        except OSError:
+            return None
+        if size <= 0 or size > self.max_bytes:
+            log.warning("relay media rejected size=%d max=%d", size, self.max_bytes)
+            return None
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+        media_id = secrets.token_urlsafe(18)
+        suffix = src.suffix.lower() if src.suffix else ".ogg"
+        if suffix not in _AUDIO_MIME_BY_SUFFIX:
+            suffix = ".ogg"
+        dest = self.media_dir / f"{media_id}{suffix}"
+        try:
+            shutil.copy2(src, dest)
+        except OSError as e:
+            log.warning("relay media copy failed: %s", type(e).__name__)
+            return None
+        self._items[media_id] = RegisteredMedia(
+            path=dest,
+            mime=mime or audio_mime_for_path(dest),
+            registered_at=time.monotonic(),
+        )
+        self._purge()
+        return media_id
+
+    def get(self, media_id: str) -> RegisteredMedia | None:
+        mid = (media_id or "").strip()
+        if not valid_media_id(mid):
+            return None
+        self._purge()
+        item = self._items.get(mid)
+        if item is None:
+            return None
+        if not self._is_managed_path(item.path) or not item.path.is_file():
+            self._drop(mid)
+            return None
+        try:
+            size = item.path.stat().st_size
+        except OSError:
+            self._drop(mid)
+            return None
+        if size <= 0 or size > self.max_bytes:
+            self._drop(mid)
+            return None
+        return item
 
 
 def parse_reply_payload(data: Any) -> tuple[str, str] | None:
@@ -768,6 +947,7 @@ class WhatsAppRelay:
         self.rcfg = rcfg
         self.loop_guard = loop_guard or LoopGuard()
         self.state = state or RelayState(rcfg.state_path)
+        self.media = MediaRegistry(rcfg.data_dir / "relay_media")
         self._http = http
         self._owns_http = http is None
         self._runner: web.AppRunner | None = None
@@ -817,7 +997,7 @@ class WhatsAppRelay:
             return list(
                 conn.execute(
                     """SELECT id, chat_jid, sender, content, timestamp, is_from_me,
-                              media_type
+                              media_type, filename
                        FROM messages
                        WHERE chat_jid = ?
                          AND timestamp > ?
@@ -1060,16 +1240,63 @@ class WhatsAppRelay:
             return 502, {"ok": False, "error": "whatsapp send failed"}
         return 200, {"ok": True, "chat_jid": chat_jid, "message_id": message_id}
 
+    def _row_media_type(self, row: sqlite3.Row) -> str:
+        try:
+            return (row["media_type"] or "").strip().lower()
+        except (KeyError, IndexError):
+            return ""
+
+    async def download_bridge_media(self, msg_id: str, chat_jid: str) -> Path | None:
+        """Ask the local bridge to decrypt media for this message id."""
+        client = await self._client()
+        url = self.rcfg.bridge_url.rstrip("/") + "/download"
+        try:
+            resp = await client.post(
+                url,
+                json={"message_id": msg_id, "chat_jid": chat_jid},
+                timeout=DOWNLOAD_TIMEOUT_SEC,
+            )
+        except httpx.HTTPError as e:
+            log.warning(
+                "relay bridge /download transport error message_id=%s err=%s",
+                msg_id, type(e).__name__,
+            )
+            return None
+        if resp.status_code >= 400:
+            log.warning(
+                "relay bridge /download rejected message_id=%s status=%d",
+                msg_id, resp.status_code,
+            )
+            return None
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict) or not data.get("success"):
+            log.warning("relay bridge /download failed message_id=%s", msg_id)
+            return None
+        path = data.get("path")
+        if not path:
+            log.warning("relay bridge /download missing path message_id=%s", msg_id)
+            return None
+        downloaded = Path(str(path))
+        if not downloaded.is_file():
+            log.warning("relay bridge /download file missing message_id=%s", msg_id)
+            return None
+        return downloaded
+
     def should_relay_row(self, row: sqlite3.Row) -> bool:
         chat_jid = (row["chat_jid"] or "").strip()
         text = (row["content"] or "").strip()
         msg_id = str(row["id"] or "")
         is_from_me = bool(row["is_from_me"])
-        if not text:
+        media_type = self._row_media_type(row)
+        voice = is_voice_media(media_type)
+        if not text and not voice:
             return False
         if self.state.is_bot_message(chat_jid, msg_id, ""):
             return False
-        if self.loop_guard.is_echo(
+        if text and self.loop_guard.is_echo(
             chat_jid=chat_jid, text=text, message_id=msg_id, is_from_me=is_from_me
         ):
             return False
@@ -1080,6 +1307,17 @@ class WhatsAppRelay:
                 chat_jid,
             )
             return False
+        if voice:
+            if not jid_allowed(chat_jid, self.rcfg.allowed_jids):
+                return False
+            if chat_jid not in self.rcfg.always_jids:
+                log.info(
+                    "relay dropped message_id=%s chat=%s reason=voice_not_always_chat",
+                    msg_id,
+                    chat_jid,
+                )
+                return False
+            return True
         return should_forward_message(
             chat_jid=chat_jid,
             text=text,
@@ -1087,6 +1325,19 @@ class WhatsAppRelay:
             always_jids=self.rcfg.always_jids,
             trigger_names=self.rcfg.trigger_names,
         )
+
+    async def handle_media(
+        self,
+        *,
+        authorization_header: str | None,
+        media_id: str,
+    ) -> tuple[int, dict[str, Any] | None, RegisteredMedia | None]:
+        if not self.authorize_reply(authorization_header):
+            return 401, {"ok": False, "error": "unauthorized"}, None
+        item = self.media.get(media_id)
+        if item is None:
+            return 404, {"ok": False, "error": "not found"}, None
+        return 200, None, item
 
     async def poll_once(self) -> None:
         if not self.rcfg.messages_db.exists():
@@ -1105,14 +1356,17 @@ class WhatsAppRelay:
                 msg_id = str(row["id"] or "")
                 ts = str(row["timestamp"] or "")
                 text = (row["content"] or "").strip()
+                media_type = self._row_media_type(row)
+                voice = is_voice_media(media_type)
                 is_bot = bool(text) and self._row_is_bot(row)
                 sender = "bot" if is_bot else self.sender_for_row(row)
-                if text:
+                history_text = text or ("[voice]" if voice else "")
+                if history_text:
                     self.state.record_event(
                         chat_jid,
                         msg_id=msg_id,
                         sender=sender,
-                        text=text,
+                        text=history_text,
                         timestamp=ts,
                         is_bot=is_bot,
                         forwarded=False,
@@ -1127,6 +1381,28 @@ class WhatsAppRelay:
                     self.state.bump(chat_jid, ts)
                     dirty = True
                     continue
+                media_url = ""
+                media_mime = ""
+                payload_media_type = ""
+                if voice:
+                    downloaded = await self.download_bridge_media(msg_id, chat_jid)
+                    if downloaded is None:
+                        # Retry on the next poll; do not skip later rows.
+                        break
+                    media_mime = audio_mime_for_path(downloaded)
+                    media_id = self.media.register_file(downloaded, media_mime)
+                    if not media_id:
+                        self.state.mark_processed(msg_id)
+                        self.state.bump(chat_jid, ts)
+                        dirty = True
+                        continue
+                    payload_media_type = "audio"
+                    media_url = media_public_url(
+                        media_id,
+                        reply_url=self.rcfg.reply_url,
+                        host=self.rcfg.reply_host,
+                        port=self.rcfg.reply_port,
+                    )
                 payload = build_webhook_payload(
                     chat_jid=chat_jid,
                     sender=self.sender_for_row(row),
@@ -1138,6 +1414,9 @@ class WhatsAppRelay:
                         current_id=msg_id,
                         current_ts=ts,
                     ),
+                    media_type=payload_media_type,
+                    media_url=media_url,
+                    media_mime=media_mime,
                 )
                 ok = await self.post_webhook(payload)
                 if not ok:
@@ -1176,8 +1455,22 @@ class WhatsAppRelay:
             )
             return web.json_response(payload, status=status)
 
+        async def media(request: web.Request) -> web.Response:
+            status, payload, item = await self.handle_media(
+                authorization_header=request.headers.get("Authorization"),
+                media_id=request.match_info.get("media_id", ""),
+            )
+            if item is None:
+                return web.json_response(payload or {"ok": False}, status=status)
+            try:
+                body = item.path.read_bytes()
+            except OSError:
+                return web.json_response({"ok": False, "error": "not found"}, status=404)
+            return web.Response(body=body, content_type=item.mime)
+
         app.router.add_get("/health", health)
         app.router.add_post("/reply", reply)
+        app.router.add_get("/media/{media_id}", media)
         return app
 
     async def start_http(self) -> None:
